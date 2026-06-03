@@ -25,7 +25,7 @@
         "displayName": "Astronomy FITS",
         "selector": [
           {
-            "filenamePattern": "*.{fits,fit,fts,arf,FIT,FITS,FTS,pi,pha}"
+            "filenamePattern": "*.{fits,fit,fts,arf,FIT,FITS,FTS,pi,pha,rsp,rsp2,dph,hk,evt,img,rmf,mkf,lc,rsp,rsp2,cat}"
           }
         ]
       }
