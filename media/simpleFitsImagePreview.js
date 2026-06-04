@@ -3,6 +3,7 @@
         constructor(options) {
             this.root = options.root;
             this.toolbarHost = options.toolbarHost || null;
+            this.onCursorSample = typeof options.onCursorSample === 'function' ? options.onCursorSample : null;
             this.imageState = null;
             this.offscreenCanvas = document.createElement('canvas');
             this.offscreenContext = this.offscreenCanvas.getContext('2d');
@@ -20,6 +21,7 @@
             this.dragState = null;
             this.cursorSample = null;
             this.lastWorld = null;
+            this.apertureOverlay = null;
 
             this._build();
             this._bindEvents();
@@ -34,6 +36,7 @@
             this.imageState = null;
             this.cursorSample = null;
             this.lastWorld = null;
+            this.apertureOverlay = null;
             this.primaryStatusEl.textContent = '';
             this.secondaryStatusEl.textContent = '';
             this.scaleSelect.value = 'zscale';
@@ -55,6 +58,12 @@
             const pixels = payload.pixels instanceof Float32Array
                 ? payload.pixels
                 : new Float32Array(payload.pixels);
+            const previousState = this.imageState;
+            const preserveView = Boolean(
+                previousState &&
+                previousState.width === payload.width &&
+                previousState.height === payload.height
+            );
 
             this.imageState = {
                 key: payload.key,
@@ -65,19 +74,35 @@
                 wcs: payload.wcs || null,
             };
 
-            this.scaleMode = payload.defaultScaleMode || 'zscale';
-            this.stretchMode = payload.defaultStretch || 'linear';
-            this.colorMap = payload.defaultColorMap || 'gray';
-            this.invertColorMap = false;
+            if (!preserveView) {
+                this.scaleMode = payload.defaultScaleMode || 'zscale';
+                this.stretchMode = payload.defaultStretch || 'linear';
+                this.colorMap = payload.defaultColorMap || 'gray';
+                this.invertColorMap = false;
+                this.invertButton.classList.remove('is-active');
+            } else if (!this.imageState.scaleModes[this.scaleMode]) {
+                this.scaleMode = payload.defaultScaleMode || 'zscale';
+            }
             this.scaleSelect.value = this.scaleMode;
             this.stretchSelect.value = this.stretchMode;
             this.colorSelect.value = this.colorMap;
-            this.invertButton.classList.remove('is-active');
+            this.invertButton.classList.toggle('is-active', this.invertColorMap);
+            this.cursorSample = null;
+            this.lastWorld = null;
             this.loadingOverlay.classList.add('hidden');
             this.toolbar.classList.remove('hidden');
             this._rebuildRaster();
-            this.fitToView();
+            if (preserveView) {
+                this._render();
+            } else {
+                this.fitToView();
+            }
             this._renderStatus();
+        }
+
+        setApertureOverlay(overlay) {
+            this.apertureOverlay = overlay || null;
+            this._render();
         }
 
         fitToView() {
@@ -306,6 +331,9 @@
             this.viewport.addEventListener('pointerleave', () => {
                 this.cursorSample = null;
                 this.lastWorld = null;
+                if (this.onCursorSample) {
+                    this.onCursorSample(null);
+                }
                 this._renderStatus();
             });
 
@@ -337,6 +365,9 @@
             ) {
                 this.cursorSample = null;
                 this.lastWorld = null;
+                if (this.onCursorSample) {
+                    this.onCursorSample(null);
+                }
                 this._renderStatus();
                 return;
             }
@@ -350,6 +381,9 @@
                 value: this.imageState.pixels[pixelIndex],
             };
             this.lastWorld = computeWorldCoordinates(this.imageState.wcs, xCoord, yCoord);
+            if (this.onCursorSample) {
+                this.onCursorSample(this.cursorSample);
+            }
             this._renderStatus();
         }
 
@@ -454,6 +488,45 @@
                 Math.round(this.imageState.width * this.zoom),
                 Math.round(this.imageState.height * this.zoom),
             );
+            this._drawApertureOverlay();
+            this.context.restore();
+        }
+
+        _drawApertureOverlay() {
+            if (!this.imageState || !this.apertureOverlay) {
+                return;
+            }
+            const overlay = this.apertureOverlay;
+            const pixelX = Math.floor(overlay.x);
+            const pixelY = Math.floor(overlay.y);
+            const radius = Math.max(0, Math.round(overlay.radius || 0));
+            const drawCell = (x, y) => {
+                if (x < 0 || y < 0 || x >= this.imageState.width || y >= this.imageState.height) {
+                    return;
+                }
+                const displayY = this.imageState.height - 1 - y;
+                const left = this.offsetX + x * this.zoom;
+                const top = this.offsetY + displayY * this.zoom;
+                const size = Math.max(1, this.zoom);
+                this.context.fillRect(left, top, size, size);
+                this.context.strokeRect(left + 0.5, top + 0.5, Math.max(1, size - 1), Math.max(1, size - 1));
+            };
+
+            this.context.save();
+            this.context.fillStyle = overlay.locked ? 'rgba(0, 255, 80, 0.22)' : 'rgba(0, 255, 80, 0.28)';
+            this.context.strokeStyle = overlay.locked ? 'rgba(190, 255, 110, 0.95)' : 'rgba(0, 255, 80, 0.95)';
+            this.context.lineWidth = Math.max(1, Math.min(2, this.zoom * 0.12));
+            if (radius > 0) {
+                for (let dy = -radius; dy <= radius; dy += 1) {
+                    for (let dx = -radius; dx <= radius; dx += 1) {
+                        if (dx * dx + dy * dy <= radius * radius) {
+                            drawCell(pixelX + dx, pixelY + dy);
+                        }
+                    }
+                }
+            } else {
+                drawCell(pixelX, pixelY);
+            }
             this.context.restore();
         }
 
