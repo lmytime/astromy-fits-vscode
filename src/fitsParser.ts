@@ -4,9 +4,21 @@ import * as path from 'path';
 
 const BLOCK_SIZE = 2880;
 const CARD_SIZE = 80;
+const MAX_PREVIEW_PIXELS = 32_000_000;
+const MAX_COLLAPSE_VALUES = 64_000_000;
 
 export type HduType = 'PRIMARY' | 'IMAGE' | 'BINTABLE' | 'TABLE' | 'UNKNOWN';
 export type HduKind = 'image' | 'table' | 'other';
+export type CollapseMethod = 'sum' | 'mean' | 'median';
+
+export interface FitsAxis {
+	index: number;
+	fitsIndex: number;
+	size: number;
+	ctype?: string;
+	cunit?: string;
+	label: string;
+}
 
 export interface HduManifest {
 	index: number;
@@ -14,6 +26,7 @@ export interface HduManifest {
 	kind: HduKind;
 	extName?: string;
 	dimensions: number[];
+	axes: FitsAxis[];
 	bitpix?: number;
 	hasData: boolean;
 	headerOffset: number;
@@ -42,6 +55,62 @@ export interface ImagePreviewData {
 	defaultScaleMode: 'zscale';
 	defaultStretch: 'linear';
 	wcs: LinearCelestialWcs | null;
+	displayAxes?: { x: number; y: number };
+	sliceAxes?: ImageSliceAxis[];
+	collapse?: ImageCollapseSummary | null;
+}
+
+export interface ImageSliceAxis {
+	axis: number;
+	index: number;
+	size: number;
+}
+
+export interface ImageCollapseSummary {
+	axis: number;
+	start: number;
+	end: number;
+	method: CollapseMethod;
+}
+
+export interface ImagePreviewRequest {
+	xAxis?: number;
+	yAxis?: number;
+	slices?: Record<number, number>;
+	collapse?: ImageCollapseSummary | null;
+}
+
+export type SpectrumSampleMode = 'single' | 'circular';
+
+export interface SpectrumPreviewRequest {
+	xAxis?: number;
+	yAxis?: number;
+	spectralAxis?: number;
+	x: number;
+	y: number;
+	mode?: SpectrumSampleMode;
+	radius?: number;
+	slices?: Record<number, number>;
+}
+
+export interface SpectrumPreviewData {
+	axis: number;
+	axisMeta: SpectrumAxisMeta;
+	axisValues: Float64Array;
+	values: Float32Array;
+	x: number;
+	y: number;
+	mode: SpectrumSampleMode;
+	radius: number;
+	sampleCount: number;
+}
+
+export interface SpectrumAxisMeta {
+	index: number;
+	size: number;
+	label: string;
+	ctype?: string;
+	cunit?: string;
 }
 
 export interface LinearCelestialWcs {
@@ -72,10 +141,28 @@ export interface TablePreviewData {
 	totalRows: number;
 }
 
+export type TableSortDirection = 'asc' | 'desc';
+
+export interface TableSortRequest {
+	columnIndex: number;
+	direction: TableSortDirection;
+}
+
 interface HeaderBlock {
 	header: Record<string, any>;
 	rawCards: string[];
 	byteLength: number;
+}
+
+interface NormalizedImageSliceRequest {
+	xAxis: number;
+	yAxis: number;
+	width: number;
+	height: number;
+	dimensions: number[];
+	slices: Map<number, number>;
+	sliceAxes: ImageSliceAxis[];
+	collapse: ImageCollapseSummary | null;
 }
 
 export async function scanFitsManifest(filePath: string): Promise<FitsManifest> {
@@ -102,6 +189,7 @@ export async function scanFitsManifest(filePath: string): Promise<FitsManifest> 
 			const kind = determineHduKind(header, type, index);
 			const extName = readExtName(header);
 			const dimensions = readDimensions(header);
+			const axes = readAxes(header, dimensions);
 			const bitpix = typeof header.BITPIX === 'number' ? header.BITPIX : undefined;
 			const dataByteLength = calculateDataBytes(header, type, dimensions, bitpix);
 			const dataByteLengthPadded = padToBlock(dataByteLength);
@@ -117,6 +205,7 @@ export async function scanFitsManifest(filePath: string): Promise<FitsManifest> 
 				kind,
 				extName,
 				dimensions,
+				axes,
 				bitpix,
 				hasData,
 				headerOffset,
@@ -251,6 +340,731 @@ export async function loadTablePreview(filePath: string, hdu: HduManifest): Prom
 	} finally {
 		await fileHandle.close();
 	}
+}
+
+export function sortTableRowIndices(
+	table: Pick<TablePreviewData, 'rows'>,
+	rowIndices: number[],
+	sort: TableSortRequest | null | undefined
+): number[] {
+	if (!sort || !Number.isInteger(sort.columnIndex) || sort.columnIndex < 0) {
+		return rowIndices.slice();
+	}
+
+	const directionMultiplier = sort.direction === 'desc' ? -1 : 1;
+	return rowIndices
+		.map((rowIndex, originalIndex) => ({ rowIndex, originalIndex }))
+		.sort((left, right) => {
+			const result = compareTableCellValues(
+				table.rows[left.rowIndex]?.[sort.columnIndex] ?? '',
+				table.rows[right.rowIndex]?.[sort.columnIndex] ?? '',
+				directionMultiplier
+			);
+			if (result !== 0) {
+				return result;
+			}
+			return left.originalIndex - right.originalIndex;
+		})
+		.map(entry => entry.rowIndex);
+}
+
+function compareTableCellValues(left: string, right: string, directionMultiplier: number): number {
+	const leftEmpty = !left.trim();
+	const rightEmpty = !right.trim();
+	if (leftEmpty || rightEmpty) {
+		if (leftEmpty && rightEmpty) {
+			return 0;
+		}
+		return leftEmpty ? 1 : -1;
+	}
+
+	const leftNumber = parseSortableNumber(left);
+	const rightNumber = parseSortableNumber(right);
+	if (typeof leftNumber === 'number' || typeof rightNumber === 'number') {
+		if (typeof leftNumber !== 'number') {
+			return 1;
+		}
+		if (typeof rightNumber !== 'number') {
+			return -1;
+		}
+		return (leftNumber - rightNumber) * directionMultiplier;
+	}
+
+	return left.localeCompare(right, undefined, {
+		numeric: true,
+		sensitivity: 'base',
+	}) * directionMultiplier;
+}
+
+function parseSortableNumber(value: string): number | undefined {
+	const trimmed = value.trim();
+	if (!trimmed) {
+		return undefined;
+	}
+	const parsed = Number(trimmed);
+	return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+export async function loadImageSlicePreview(
+	filePath: string,
+	hdu: HduManifest,
+	request: ImagePreviewRequest = {}
+): Promise<ImagePreviewData> {
+	if (hdu.kind !== 'image') {
+		throw new Error(`HDU ${hdu.index} does not contain image data.`);
+	}
+	if (typeof hdu.bitpix !== 'number') {
+		throw new Error(`HDU ${hdu.index} is missing BITPIX.`);
+	}
+
+	const fileStats = await stat(filePath);
+	const fileHandle = await open(filePath, 'r');
+	try {
+		const headerBlock = await readHeaderBlock(fileHandle, fileStats.size, hdu.headerOffset);
+		if (!headerBlock) {
+			throw new Error(`Unable to read header for HDU ${hdu.index}.`);
+		}
+
+		const sliceRequest = normalizeImagePreviewRequest(hdu, headerBlock.header, request);
+		const pixels = await readImageSlicePixels(fileHandle, hdu, headerBlock.header, sliceRequest);
+		return {
+			width: sliceRequest.width,
+			height: sliceRequest.height,
+			pixels,
+			scaleModes: computeScaleModes(pixels),
+			defaultScaleMode: 'zscale',
+			defaultStretch: 'linear',
+			wcs: extractCelestialWcsForAxes(headerBlock.header, sliceRequest.xAxis, sliceRequest.yAxis),
+			displayAxes: {
+				x: sliceRequest.xAxis,
+				y: sliceRequest.yAxis,
+			},
+			sliceAxes: sliceRequest.sliceAxes,
+			collapse: sliceRequest.collapse,
+		};
+	} finally {
+		await fileHandle.close();
+	}
+}
+
+export async function loadSpectrumPreview(
+	filePath: string,
+	hdu: HduManifest,
+	request: SpectrumPreviewRequest
+): Promise<SpectrumPreviewData> {
+	if (hdu.kind !== 'image') {
+		throw new Error(`HDU ${hdu.index} does not contain image data.`);
+	}
+	if (typeof hdu.bitpix !== 'number') {
+		throw new Error(`HDU ${hdu.index} is missing BITPIX.`);
+	}
+
+	const fileStats = await stat(filePath);
+	const fileHandle = await open(filePath, 'r');
+	try {
+		const headerBlock = await readHeaderBlock(fileHandle, fileStats.size, hdu.headerOffset);
+		if (!headerBlock) {
+			throw new Error(`Unable to read header for HDU ${hdu.index}.`);
+		}
+
+		const normalized = normalizeSpectrumPreviewRequest(hdu, headerBlock.header, request);
+		const bytesPerPixel = Math.abs(hdu.bitpix) / 8;
+		const values = new Float32Array(normalized.dimensions[normalized.spectralAxis]);
+		for (let spectralIndex = 0; spectralIndex < values.length; spectralIndex += 1) {
+			values[spectralIndex] = await readSpectrumValue(
+				fileHandle,
+				hdu,
+				headerBlock.header,
+				normalized,
+				spectralIndex,
+				bytesPerPixel
+			);
+		}
+
+		return {
+			axis: normalized.spectralAxis,
+			axisMeta: buildSpectrumAxisMeta(hdu, normalized.spectralAxis),
+			axisValues: buildAxisWorldValues(headerBlock.header, normalized.spectralAxis, values.length),
+			values,
+			x: normalized.x,
+			y: normalized.y,
+			mode: normalized.mode,
+			radius: normalized.radius,
+			sampleCount: normalized.sampleCount,
+		};
+	} finally {
+		await fileHandle.close();
+	}
+}
+
+interface NormalizedSpectrumPreviewRequest {
+	xAxis: number;
+	yAxis: number;
+	spectralAxis: number;
+	x: number;
+	y: number;
+	mode: SpectrumSampleMode;
+	radius: number;
+	dimensions: number[];
+	slices: Map<number, number>;
+	sampleRows: SpectrumSampleRow[];
+	sampleCount: number;
+}
+
+interface SpectrumSampleRow {
+	y: number;
+	xStart: number;
+	xEnd: number;
+}
+
+function normalizeSpectrumPreviewRequest(
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: SpectrumPreviewRequest
+): NormalizedSpectrumPreviewRequest {
+	const dimensions = hdu.dimensions.map(size => Math.max(0, size));
+	const activeAxes = getActiveAxisIndices(dimensions);
+	if (activeAxes.length < 3) {
+		throw new Error(`HDU ${hdu.index} does not have a spectral cube axis.`);
+	}
+	if (activeAxes.length > 4) {
+		throw new Error(`Data cube preview supports up to 4 non-singleton dimensions; HDU ${hdu.index} has ${activeAxes.length}.`);
+	}
+
+	const [defaultX, defaultY] = chooseDefaultDisplayAxes(header, dimensions);
+	const xAxis = normalizeAxisIndex(request.xAxis, defaultX, dimensions.length, 'X display');
+	const yAxis = normalizeAxisIndex(request.yAxis, defaultY, dimensions.length, 'Y display');
+	if (xAxis === yAxis) {
+		throw new Error('Display axes must be different.');
+	}
+	const spectralAxis = normalizeAxisIndex(
+		request.spectralAxis,
+		chooseDefaultSpectralAxis(header, dimensions, xAxis, yAxis),
+		dimensions.length,
+		'Spectral'
+	);
+	if (spectralAxis === xAxis || spectralAxis === yAxis) {
+		throw new Error('Spectral axis cannot be one of the display axes.');
+	}
+	if (dimensions[spectralAxis] <= 1) {
+		throw new Error('Spectral axis must have more than one slice.');
+	}
+
+	const x = normalizeCoordinateIndex(request.x, dimensions[xAxis], 'x');
+	const y = normalizeCoordinateIndex(request.y, dimensions[yAxis], 'y');
+	const mode: SpectrumSampleMode = 'circular';
+	const radius = clampInteger(request.radius ?? 0, 0, Math.max(dimensions[xAxis], dimensions[yAxis]));
+	const sampleRows = buildSpectrumSampleRows(radius, x, y, dimensions[xAxis], dimensions[yAxis]);
+	const sampleCount = sampleRows.reduce((total, row) => total + row.xEnd - row.xStart + 1, 0);
+	const slices = new Map<number, number>();
+	for (let axis = 0; axis < dimensions.length; axis += 1) {
+		if (axis === xAxis || axis === yAxis || axis === spectralAxis) {
+			continue;
+		}
+		slices.set(axis, normalizeSliceIndex(request.slices, axis, dimensions[axis]));
+	}
+
+	return {
+		xAxis,
+		yAxis,
+		spectralAxis,
+		x,
+		y,
+		mode,
+		radius,
+		dimensions,
+		slices,
+		sampleRows,
+		sampleCount,
+	};
+}
+
+async function readSpectrumValue(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: NormalizedSpectrumPreviewRequest,
+	spectralIndex: number,
+	bytesPerPixel: number
+): Promise<number> {
+	let total = 0;
+	let count = 0;
+
+	if (request.xAxis === 0) {
+		for (const row of request.sampleRows) {
+			const coords = new Array<number>(request.dimensions.length).fill(0);
+			for (const [axis, index] of request.slices) {
+				coords[axis] = index;
+			}
+			coords[request.xAxis] = row.xStart;
+			coords[request.yAxis] = row.y;
+			coords[request.spectralAxis] = spectralIndex;
+			const rowPixelCount = row.xEnd - row.xStart + 1;
+			const rowByteLength = rowPixelCount * bytesPerPixel;
+			const rowStart = hdu.dataOffset + computeLinearPixelOffset(coords, request.dimensions) * bytesPerPixel;
+			const rowBytes = await readBytes(fileHandle, rowStart, rowByteLength);
+			if (rowBytes.byteLength < rowByteLength) {
+				throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
+			}
+			const rowPixels = decodeImagePixels(rowBytes, hdu.bitpix!, header, rowPixelCount);
+			for (const value of rowPixels) {
+				if (Number.isFinite(value)) {
+					total += value;
+					count += 1;
+				}
+			}
+		}
+		return count ? total : Number.NaN;
+	}
+
+	for (const row of request.sampleRows) {
+		const coords = new Array<number>(request.dimensions.length).fill(0);
+		for (const [axis, index] of request.slices) {
+			coords[axis] = index;
+		}
+		coords[request.yAxis] = row.y;
+		coords[request.spectralAxis] = spectralIndex;
+		for (let x = row.xStart; x <= row.xEnd; x += 1) {
+			coords[request.xAxis] = x;
+			const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+			if (Number.isFinite(value)) {
+				total += value;
+				count += 1;
+			}
+		}
+	}
+	return count ? total : Number.NaN;
+}
+
+function buildSpectrumSampleRows(
+	radius: number,
+	x: number,
+	y: number,
+	width: number,
+	height: number
+): SpectrumSampleRow[] {
+	const rows: SpectrumSampleRow[] = [];
+	for (let dy = -radius; dy <= radius; dy += 1) {
+		const sampleY = y + dy;
+		if (sampleY < 0 || sampleY >= height) {
+			continue;
+		}
+		const dxLimit = Math.floor(Math.sqrt(Math.max(0, radius * radius - dy * dy)));
+		const xStart = Math.max(0, x - dxLimit);
+		const xEnd = Math.min(width - 1, x + dxLimit);
+		rows.push({ y: sampleY, xStart, xEnd });
+	}
+	return rows.length ? rows : [{ y, xStart: x, xEnd: x }];
+}
+
+function normalizeImagePreviewRequest(
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: ImagePreviewRequest
+): NormalizedImageSliceRequest {
+	const dimensions = hdu.dimensions.map(size => Math.max(0, size));
+	const dimensionCount = dimensions.length;
+	const activeAxes = getActiveAxisIndices(dimensions);
+	const selectableAxes = activeAxes.length >= 2
+		? activeAxes
+		: dimensions.map((size, axis) => ({ size, axis })).filter(entry => entry.size > 0).map(entry => entry.axis);
+	if (selectableAxes.length < 2) {
+		throw new Error(`HDU ${hdu.index} image preview requires at least 2 axes.`);
+	}
+	if (activeAxes.length > 4) {
+		throw new Error(`Data cube preview supports up to 4 non-singleton dimensions; HDU ${hdu.index} has ${activeAxes.length}.`);
+	}
+
+	const [defaultX, defaultY] = chooseDefaultDisplayAxes(header, dimensions);
+	const xAxis = normalizeAxisIndex(request.xAxis, defaultX, dimensionCount, 'X display');
+	const yAxis = normalizeAxisIndex(request.yAxis, defaultY, dimensionCount, 'Y display');
+	if (xAxis === yAxis) {
+		throw new Error('Display axes must be different.');
+	}
+	if (activeAxes.length >= 2 && (!activeAxes.includes(xAxis) || !activeAxes.includes(yAxis))) {
+		throw new Error('Display axes must use non-singleton dimensions.');
+	}
+
+	const width = dimensions[xAxis];
+	const height = dimensions[yAxis];
+	if (width <= 0 || height <= 0) {
+		throw new Error(`Selected display axes have invalid dimensions (${width}x${height}).`);
+	}
+	if (width * height > MAX_PREVIEW_PIXELS) {
+		throw new Error(`Selected slice is too large for preview (${width}x${height}).`);
+	}
+
+	const collapse = normalizeCollapseRequest(request.collapse, dimensions, xAxis, yAxis);
+	if (collapse && width * height * (collapse.end - collapse.start + 1) > MAX_COLLAPSE_VALUES) {
+		throw new Error('Collapse range is too large for the built-in preview.');
+	}
+
+	const slices = new Map<number, number>();
+	const sliceAxes: ImageSliceAxis[] = [];
+	for (let axis = 0; axis < dimensionCount; axis += 1) {
+		if (axis === xAxis || axis === yAxis || axis === collapse?.axis) {
+			continue;
+		}
+		const index = normalizeSliceIndex(request.slices, axis, dimensions[axis]);
+		slices.set(axis, index);
+		if (dimensions[axis] <= 1) {
+			continue;
+		}
+		sliceAxes.push({
+			axis,
+			index,
+			size: dimensions[axis],
+		});
+	}
+
+	return {
+		xAxis,
+		yAxis,
+		width,
+		height,
+		dimensions,
+		slices,
+		sliceAxes,
+		collapse,
+	};
+}
+
+async function readImageSlicePixels(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: NormalizedImageSliceRequest
+): Promise<Float32Array> {
+	const pixelCount = request.width * request.height;
+	const pixels = new Float32Array(pixelCount);
+	const bytesPerPixel = Math.abs(hdu.bitpix!) / 8;
+
+	if (request.collapse) {
+		if ((request.collapse.method === 'sum' || request.collapse.method === 'mean') && request.xAxis === 0) {
+			return readCollapsedRows(fileHandle, hdu, header, request, bytesPerPixel);
+		}
+		for (let y = 0; y < request.height; y += 1) {
+			for (let x = 0; x < request.width; x += 1) {
+				pixels[y * request.width + x] = await readCollapsedPixel(fileHandle, hdu, header, request, x, y, bytesPerPixel);
+			}
+		}
+		return pixels;
+	}
+
+	if (request.xAxis === 0) {
+		const rowByteLength = request.width * bytesPerPixel;
+		for (let y = 0; y < request.height; y += 1) {
+			const coords = buildBaseCoordinates(request);
+			coords[request.xAxis] = 0;
+			coords[request.yAxis] = y;
+			const rowStart = hdu.dataOffset + computeLinearPixelOffset(coords, request.dimensions) * bytesPerPixel;
+			const rowBytes = await readBytes(fileHandle, rowStart, rowByteLength);
+			if (rowBytes.byteLength < rowByteLength) {
+				throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
+			}
+			pixels.set(decodeImagePixels(rowBytes, hdu.bitpix!, header, request.width), y * request.width);
+		}
+		return pixels;
+	}
+
+	for (let y = 0; y < request.height; y += 1) {
+		for (let x = 0; x < request.width; x += 1) {
+			const coords = buildBaseCoordinates(request);
+			coords[request.xAxis] = x;
+			coords[request.yAxis] = y;
+			pixels[y * request.width + x] = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+		}
+	}
+	return pixels;
+}
+
+async function readCollapsedRows(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: NormalizedImageSliceRequest,
+	bytesPerPixel: number
+): Promise<Float32Array> {
+	const collapse = request.collapse!;
+	const pixelCount = request.width * request.height;
+	const totals = new Float64Array(pixelCount);
+	const counts = new Uint32Array(pixelCount);
+	const rowByteLength = request.width * bytesPerPixel;
+
+	for (let collapseIndex = collapse.start; collapseIndex <= collapse.end; collapseIndex += 1) {
+		for (let y = 0; y < request.height; y += 1) {
+			const coords = buildBaseCoordinates(request);
+			coords[request.xAxis] = 0;
+			coords[request.yAxis] = y;
+			coords[collapse.axis] = collapseIndex;
+			const rowStart = hdu.dataOffset + computeLinearPixelOffset(coords, request.dimensions) * bytesPerPixel;
+			const rowBytes = await readBytes(fileHandle, rowStart, rowByteLength);
+			if (rowBytes.byteLength < rowByteLength) {
+				throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
+			}
+			const rowPixels = decodeImagePixels(rowBytes, hdu.bitpix!, header, request.width);
+			for (let x = 0; x < request.width; x += 1) {
+				const value = rowPixels[x];
+				if (Number.isFinite(value)) {
+					const pixelIndex = y * request.width + x;
+					totals[pixelIndex] += value;
+					counts[pixelIndex] += 1;
+				}
+			}
+		}
+	}
+
+	const pixels = new Float32Array(pixelCount);
+	for (let index = 0; index < pixelCount; index += 1) {
+		if (!counts[index]) {
+			pixels[index] = Number.NaN;
+			continue;
+		}
+		pixels[index] = collapse.method === 'sum' ? totals[index] : totals[index] / counts[index];
+	}
+	return pixels;
+}
+
+async function readCollapsedPixel(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: NormalizedImageSliceRequest,
+	x: number,
+	y: number,
+	bytesPerPixel: number
+): Promise<number> {
+	const collapse = request.collapse!;
+	const coords = buildBaseCoordinates(request);
+	coords[request.xAxis] = x;
+	coords[request.yAxis] = y;
+
+	if (collapse.method === 'sum' || collapse.method === 'mean') {
+		let total = 0;
+		let count = 0;
+		for (let index = collapse.start; index <= collapse.end; index += 1) {
+			coords[collapse.axis] = index;
+			const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+			if (Number.isFinite(value)) {
+				total += value;
+				count += 1;
+			}
+		}
+		if (!count) {
+			return Number.NaN;
+		}
+		return collapse.method === 'sum' ? total : total / count;
+	}
+
+	const values: number[] = [];
+	for (let index = collapse.start; index <= collapse.end; index += 1) {
+		coords[collapse.axis] = index;
+		const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+		if (Number.isFinite(value)) {
+			values.push(value);
+		}
+	}
+	if (!values.length) {
+		return Number.NaN;
+	}
+	values.sort((left, right) => left - right);
+	return percentileSorted(values, 0.5);
+}
+
+async function readPixel(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	dimensions: number[],
+	coords: number[],
+	bytesPerPixel: number
+): Promise<number> {
+	const byteOffset = hdu.dataOffset + computeLinearPixelOffset(coords, dimensions) * bytesPerPixel;
+	const bytes = await readBytes(fileHandle, byteOffset, bytesPerPixel);
+	if (bytes.byteLength < bytesPerPixel) {
+		throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
+	}
+	return decodeImagePixel(bytes, 0, hdu.bitpix!, header);
+}
+
+function buildBaseCoordinates(request: NormalizedImageSliceRequest): number[] {
+	const coords = new Array<number>(request.dimensions.length).fill(0);
+	for (const [axis, index] of request.slices) {
+		coords[axis] = index;
+	}
+	return coords;
+}
+
+function computeLinearPixelOffset(coords: number[], dimensions: number[]): number {
+	let offset = 0;
+	let stride = 1;
+	for (let axis = 0; axis < dimensions.length; axis += 1) {
+		offset += coords[axis] * stride;
+		stride *= dimensions[axis];
+	}
+	return offset;
+}
+
+function chooseDefaultDisplayAxes(header: Record<string, any>, dimensions: number[]): [number, number] {
+	const activeAxes = getActiveAxisIndices(dimensions);
+	const selectableAxes = activeAxes.length >= 2
+		? activeAxes
+		: dimensions.map((size, axis) => ({ size, axis })).filter(entry => entry.size > 0).map(entry => entry.axis);
+	const celestial = findCelestialAxes(header, selectableAxes);
+	if (celestial) {
+		return celestial;
+	}
+	const spatialAxes = selectableAxes.filter(axis => !isSpectralAxisCtype(readAxisCtype(header, axis)));
+	if (spatialAxes.length >= 2) {
+		return [spatialAxes[0], spatialAxes[1]];
+	}
+	return [selectableAxes[0] ?? 0, selectableAxes[1] ?? 1];
+}
+
+function chooseDefaultSpectralAxis(header: Record<string, any>, dimensions: number[], xAxis: number, yAxis: number): number {
+	const candidates = getActiveAxisIndices(dimensions).filter(axis => axis !== xAxis && axis !== yAxis);
+	const spectralCandidate = candidates.find(axis => isSpectralAxisCtype(readAxisCtype(header, axis)));
+	return spectralCandidate ?? candidates[0] ?? 0;
+}
+
+function buildSpectrumAxisMeta(hdu: HduManifest, axisIndex: number): SpectrumAxisMeta {
+	const axis = hdu.axes.find(candidate => candidate.index === axisIndex);
+	if (axis) {
+		return {
+			index: axis.index,
+			size: axis.size,
+			label: axis.label,
+			ctype: axis.ctype,
+			cunit: axis.cunit,
+		};
+	}
+	return {
+		index: axisIndex,
+		size: hdu.dimensions[axisIndex] ?? 0,
+		label: `NAXIS${axisIndex + 1}`,
+	};
+}
+
+function buildAxisWorldValues(header: Record<string, any>, axis: number, size: number): Float64Array {
+	const values = new Float64Array(size);
+	const fitsAxis = axis + 1;
+	const crpix = asNumber(header[`CRPIX${fitsAxis}`]) ?? 1;
+	const crval = asNumber(header[`CRVAL${fitsAxis}`]) ?? 0;
+	const cdelt = asNumber(header[`CDELT${fitsAxis}`]) ?? 1;
+	for (let index = 0; index < size; index += 1) {
+		values[index] = crval + ((index + 1) - crpix) * cdelt;
+	}
+	return values;
+}
+
+function getActiveAxisIndices(dimensions: number[]): number[] {
+	return dimensions
+		.map((size, axis) => ({ size, axis }))
+		.filter(entry => entry.size > 1)
+		.map(entry => entry.axis);
+}
+
+function findCelestialAxes(header: Record<string, any>, axes: number[]): [number, number] | null {
+	let raAxis: number | undefined;
+	let decAxis: number | undefined;
+	for (const axis of axes) {
+		const ctype = readAxisCtype(header, axis);
+		if (typeof raAxis === 'undefined' && ctype.startsWith('RA')) {
+			raAxis = axis;
+		}
+		if (typeof decAxis === 'undefined' && ctype.startsWith('DEC')) {
+			decAxis = axis;
+		}
+	}
+	return typeof raAxis === 'number' && typeof decAxis === 'number' && raAxis !== decAxis
+		? [raAxis, decAxis]
+		: null;
+}
+
+function isSpectralAxisCtype(ctype: string): boolean {
+	return (
+		ctype.startsWith('FREQ') ||
+		ctype.startsWith('VELO') ||
+		ctype.startsWith('VRAD') ||
+		ctype.startsWith('VOPT') ||
+		ctype.startsWith('WAVE') ||
+		ctype.startsWith('AWAV') ||
+		ctype.startsWith('ENER') ||
+		ctype.startsWith('CHANNEL')
+	);
+}
+
+function normalizeAxisIndex(value: unknown, fallback: number, dimensionCount: number, label: string): number {
+	if (typeof value === 'undefined') {
+		return fallback;
+	}
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value >= dimensionCount) {
+		throw new Error(`${label} axis is out of range.`);
+	}
+	return value;
+}
+
+function normalizeSliceIndex(slices: Record<number, number> | undefined, axis: number, size: number): number {
+	const value = slices?.[axis];
+	if (typeof value === 'undefined') {
+		return 0;
+	}
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value >= size) {
+		throw new Error(`Slice index for axis ${axis} is out of range.`);
+	}
+	return value;
+}
+
+function normalizeCoordinateIndex(value: unknown, size: number, label: string): number {
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value >= size) {
+		throw new Error(`Spectrum ${label} coordinate is out of range.`);
+	}
+	return value;
+}
+
+function clampInteger(value: unknown, minimum: number, maximum: number): number {
+	const numeric = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : minimum;
+	return Math.min(maximum, Math.max(minimum, numeric));
+}
+
+function normalizeCollapseRequest(
+	collapse: ImageCollapseSummary | null | undefined,
+	dimensions: number[],
+	xAxis: number,
+	yAxis: number
+): ImageCollapseSummary | null {
+	if (!collapse) {
+		return null;
+	}
+
+	const { axis, start, end, method } = collapse;
+	if (method !== 'sum' && method !== 'mean' && method !== 'median') {
+		throw new Error(`Unsupported collapse method: ${String(method)}.`);
+	}
+	if (typeof axis !== 'number' || !Number.isInteger(axis) || axis < 0 || axis >= dimensions.length) {
+		throw new Error('Collapse axis is out of range.');
+	}
+	if (axis === xAxis || axis === yAxis) {
+		throw new Error('Collapse axis cannot be one of the display axes.');
+	}
+	const size = dimensions[axis];
+	if (
+		typeof start !== 'number' ||
+		typeof end !== 'number' ||
+		!Number.isInteger(start) ||
+		!Number.isInteger(end) ||
+		start < 0 ||
+		end < 0 ||
+		start >= size ||
+		end >= size
+	) {
+		throw new Error(`Collapse range for axis ${axis} is out of range.`);
+	}
+	if (start > end) {
+		throw new Error('Collapse range start must be less than or equal to end.');
+	}
+
+	return { axis, start, end, method };
 }
 
 async function readHeaderBlock(
@@ -411,6 +1225,29 @@ function readDimensions(header: Record<string, any>): number[] {
 	return dims;
 }
 
+function readAxes(header: Record<string, any>, dimensions: number[]): FitsAxis[] {
+	return dimensions.map((size, index) => {
+		const fitsIndex = index + 1;
+		const ctype = cleanHeaderString(header[`CTYPE${fitsIndex}`]);
+		const cunit = cleanHeaderString(header[`CUNIT${fitsIndex}`]);
+		const labelParts = [`NAXIS${fitsIndex}`];
+		if (ctype) {
+			labelParts.push(ctype);
+		}
+		if (cunit) {
+			labelParts.push(`[${cunit}]`);
+		}
+		return {
+			index,
+			fitsIndex,
+			size,
+			ctype,
+			cunit,
+			label: labelParts.join(' '),
+		};
+	});
+}
+
 function calculateDataBytes(header: Record<string, any>, type: HduType, dimensions: number[], bitpix?: number): number {
 	if (type === 'BINTABLE' || type === 'TABLE') {
 		const rowLength = typeof header.NAXIS1 === 'number' ? header.NAXIS1 : 0;
@@ -444,47 +1281,56 @@ function decodeImagePixels(
 	pixelCount: number
 ): Float32Array {
 	const pixels = new Float32Array(pixelCount);
+
+	for (let index = 0; index < pixelCount; index += 1) {
+		const offset = index * Math.abs(bitpix / 8);
+		pixels[index] = decodeImagePixel(bytes, offset, bitpix, header);
+	}
+
+	return pixels;
+}
+
+function decodeImagePixel(
+	bytes: Buffer,
+	offset: number,
+	bitpix: number,
+	header: Record<string, any>
+): number {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 	const bscale = typeof header.BSCALE === 'number' ? header.BSCALE : 1;
 	const bzero = typeof header.BZERO === 'number' ? header.BZERO : 0;
 	const blank = typeof header.BLANK === 'number' ? header.BLANK : undefined;
 	const applyScaling = bscale !== 1 || bzero !== 0;
 
-	for (let index = 0; index < pixelCount; index += 1) {
-		const offset = index * Math.abs(bitpix / 8);
-		let value: number;
-		switch (bitpix) {
-			case 8:
-				value = view.getUint8(offset);
-				break;
-			case 16:
-				value = view.getInt16(offset, false);
-				break;
-			case 32:
-				value = view.getInt32(offset, false);
-				break;
-			case 64:
-				value = Number(view.getBigInt64(offset, false));
-				break;
-			case -32:
-				value = view.getFloat32(offset, false);
-				break;
-			case -64:
-				value = view.getFloat64(offset, false);
-				break;
-			default:
-				throw new Error(`Unsupported BITPIX ${bitpix} for image preview.`);
-		}
-
-		if (typeof blank === 'number' && value === blank) {
-			pixels[index] = Number.NaN;
-			continue;
-		}
-
-		pixels[index] = applyScaling ? value * bscale + bzero : value;
+	let value: number;
+	switch (bitpix) {
+		case 8:
+			value = view.getUint8(offset);
+			break;
+		case 16:
+			value = view.getInt16(offset, false);
+			break;
+		case 32:
+			value = view.getInt32(offset, false);
+			break;
+		case 64:
+			value = Number(view.getBigInt64(offset, false));
+			break;
+		case -32:
+			value = view.getFloat32(offset, false);
+			break;
+		case -64:
+			value = view.getFloat64(offset, false);
+			break;
+		default:
+			throw new Error(`Unsupported BITPIX ${bitpix} for image preview.`);
 	}
 
-	return pixels;
+	if (typeof blank === 'number' && value === blank) {
+		return Number.NaN;
+	}
+
+	return applyScaling ? value * bscale + bzero : value;
 }
 
 function buildTableColumns(header: Record<string, any>, isAsciiTable: boolean): TableColumn[] {
@@ -728,26 +1574,37 @@ function normalizeLimits(limits: [number, number]): [number, number] {
 }
 
 function extractCelestialWcs(header: Record<string, any>): LinearCelestialWcs | null {
-	const ctype1 = typeof header.CTYPE1 === 'string' ? header.CTYPE1.toUpperCase() : '';
-	const ctype2 = typeof header.CTYPE2 === 'string' ? header.CTYPE2.toUpperCase() : '';
+	return extractCelestialWcsForAxes(header, 0, 1);
+}
+
+function extractCelestialWcsForAxes(header: Record<string, any>, xAxis: number, yAxis: number): LinearCelestialWcs | null {
+	const ctypeX = readAxisCtype(header, xAxis);
+	const ctypeY = readAxisCtype(header, yAxis);
+	const xIsRa = ctypeX.startsWith('RA');
+	const yIsRa = ctypeY.startsWith('RA');
+	const xIsDec = ctypeX.startsWith('DEC');
+	const yIsDec = ctypeY.startsWith('DEC');
+	const raAxis = xIsRa ? xAxis : (yIsRa ? yAxis : undefined);
+	const decAxis = xIsDec ? xAxis : (yIsDec ? yAxis : undefined);
 	if (
-		!ctype1.startsWith('RA') ||
-		!ctype2.startsWith('DEC') ||
-		typeof header.CRVAL1 !== 'number' ||
-		typeof header.CRVAL2 !== 'number' ||
-		typeof header.CRPIX1 !== 'number' ||
-		typeof header.CRPIX2 !== 'number'
+		typeof raAxis !== 'number' ||
+		typeof decAxis !== 'number' ||
+		raAxis === decAxis ||
+		typeof header[`CRVAL${raAxis + 1}`] !== 'number' ||
+		typeof header[`CRVAL${decAxis + 1}`] !== 'number' ||
+		typeof header[`CRPIX${xAxis + 1}`] !== 'number' ||
+		typeof header[`CRPIX${yAxis + 1}`] !== 'number'
 	) {
 		return null;
 	}
 
-	const cd = computeCdMatrix(header);
+	const cd = computeCdMatrixForAxes(header, raAxis, decAxis, xAxis, yAxis);
 	if (!cd) {
 		return null;
 	}
 
-	const unitScale1 = angularUnitToDegrees(header.CUNIT1);
-	const unitScale2 = angularUnitToDegrees(header.CUNIT2);
+	const unitScale1 = angularUnitToDegrees(header[`CUNIT${raAxis + 1}`]);
+	const unitScale2 = angularUnitToDegrees(header[`CUNIT${decAxis + 1}`]);
 	const matrix: [[number, number], [number, number]] = [
 		[cd[0][0] * unitScale1, cd[0][1] * unitScale1],
 		[cd[1][0] * unitScale2, cd[1][1] * unitScale2],
@@ -757,15 +1614,60 @@ function extractCelestialWcs(header: Record<string, any>): LinearCelestialWcs | 
 		return null;
 	}
 
-	const projection = ctype1.includes('TAN') && ctype2.includes('TAN') ? 'TAN' : 'LINEAR';
+	const projection = readAxisCtype(header, raAxis).includes('TAN') && readAxisCtype(header, decAxis).includes('TAN') ? 'TAN' : 'LINEAR';
 	return {
 		frame: 'ICRS',
 		unit: 'deg',
 		projection,
-		crpix: [header.CRPIX1, header.CRPIX2],
-		crval: [header.CRVAL1 * unitScale1, header.CRVAL2 * unitScale2],
+		crpix: [header[`CRPIX${xAxis + 1}`], header[`CRPIX${yAxis + 1}`]],
+		crval: [header[`CRVAL${raAxis + 1}`] * unitScale1, header[`CRVAL${decAxis + 1}`] * unitScale2],
 		cd: matrix,
 	};
+}
+
+function computeCdMatrixForAxes(
+	header: Record<string, any>,
+	raAxis: number,
+	decAxis: number,
+	xAxis: number,
+	yAxis: number
+): [[number, number], [number, number]] | null {
+	const direct: [[number | undefined, number | undefined], [number | undefined, number | undefined]] = [
+		[asNumber(header[`CD${raAxis + 1}_${xAxis + 1}`]), asNumber(header[`CD${raAxis + 1}_${yAxis + 1}`])],
+		[asNumber(header[`CD${decAxis + 1}_${xAxis + 1}`]), asNumber(header[`CD${decAxis + 1}_${yAxis + 1}`])],
+	];
+	if (direct.every(row => row.every(value => typeof value === 'number'))) {
+		return [
+			[direct[0][0]!, direct[0][1]!],
+			[direct[1][0]!, direct[1][1]!],
+		];
+	}
+
+	const cdeltRa = asNumber(header[`CDELT${raAxis + 1}`]);
+	const cdeltDec = asNumber(header[`CDELT${decAxis + 1}`]);
+	if (typeof cdeltRa !== 'number' || typeof cdeltDec !== 'number') {
+		return xAxis === 0 && yAxis === 1 && raAxis === 0 && decAxis === 1
+			? computeCdMatrix(header)
+			: null;
+	}
+
+	const hasPc =
+		typeof header[`PC${raAxis + 1}_${xAxis + 1}`] === 'number' ||
+		typeof header[`PC${raAxis + 1}_${yAxis + 1}`] === 'number' ||
+		typeof header[`PC${decAxis + 1}_${xAxis + 1}`] === 'number' ||
+		typeof header[`PC${decAxis + 1}_${yAxis + 1}`] === 'number';
+	if (hasPc || xAxis !== 0 || yAxis !== 1 || raAxis !== 0 || decAxis !== 1) {
+		const pcRaX = asNumber(header[`PC${raAxis + 1}_${xAxis + 1}`]) ?? (raAxis === xAxis ? 1 : 0);
+		const pcRaY = asNumber(header[`PC${raAxis + 1}_${yAxis + 1}`]) ?? (raAxis === yAxis ? 1 : 0);
+		const pcDecX = asNumber(header[`PC${decAxis + 1}_${xAxis + 1}`]) ?? (decAxis === xAxis ? 1 : 0);
+		const pcDecY = asNumber(header[`PC${decAxis + 1}_${yAxis + 1}`]) ?? (decAxis === yAxis ? 1 : 0);
+		return [
+			[pcRaX * cdeltRa, pcRaY * cdeltRa],
+			[pcDecX * cdeltDec, pcDecY * cdeltDec],
+		];
+	}
+
+	return computeCdMatrix(header);
 }
 
 function computeCdMatrix(header: Record<string, any>): [[number, number], [number, number]] | null {
@@ -809,12 +1711,24 @@ function computeCdMatrix(header: Record<string, any>): [[number, number], [numbe
 	];
 }
 
+function readAxisCtype(header: Record<string, any>, axis: number): string {
+	return cleanHeaderString(header[`CTYPE${axis + 1}`])?.toUpperCase() ?? '';
+}
+
 function angularUnitToDegrees(unitValue: unknown): number {
-	const unit = typeof unitValue === 'string' ? unitValue.replace(/'/g, '').trim().toLowerCase() : '';
+	const unit = cleanHeaderString(unitValue)?.toLowerCase() ?? '';
 	if (unit === 'rad' || unit === 'radian' || unit === 'radians') {
 		return 180 / Math.PI;
 	}
 	return 1;
+}
+
+function cleanHeaderString(value: unknown): string | undefined {
+	if (typeof value !== 'string') {
+		return undefined;
+	}
+	const cleaned = value.replace(/'/g, '').trim();
+	return cleaned || undefined;
 }
 
 function asNumber(value: unknown): number | undefined {

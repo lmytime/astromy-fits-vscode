@@ -1,12 +1,12 @@
 import * as vscode from 'vscode';
 import { Disposable, disposeAll } from './dispose';
 import { getNonce } from './util';
-import { loadImagePreview, loadTablePreview, type FitsManifest, type HduManifest, type TablePreviewData, loadHeaderCards, scanFitsManifest } from './fitsParser';
+import { loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
 
 const DEFAULT_TABLE_PAGE_SIZE = 50;
 const TABLE_PAGE_SIZES = [50, 100, 200, 500];
 
-type RequestMethod = 'getHeaderCards' | 'getImagePreview' | 'getTableMeta' | 'getTablePage';
+type RequestMethod = 'getHeaderCards' | 'getImagePreview' | 'getSpectrumPreview' | 'getTableMeta' | 'getTablePage';
 
 interface RequestMessage {
 	type: 'request';
@@ -113,7 +113,7 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		};
 	}
 
-	public async getTablePage(index: number, page: number, pageSize: number, searchTerm: string): Promise<{
+	public async getTablePage(index: number, page: number, pageSize: number, searchTerm: string, sort: TableSortRequest | null): Promise<{
 		rows: string[][];
 		page: number;
 		pageSize: number;
@@ -127,8 +127,13 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 
 		if (!normalizedTerm) {
 			this.tableSearchCache.delete(index);
+			const rowIndices = sortTableRowIndices(
+				table,
+				Array.from({ length: table.rows.length }, (_, rowIndex) => rowIndex),
+				sort
+			);
 			return {
-				rows: table.rows.slice(start, end),
+				rows: rowIndices.slice(start, end).map(rowIndex => table.rows[rowIndex]),
 				page,
 				pageSize,
 				totalRows: table.totalRows,
@@ -137,7 +142,8 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		}
 
 		const matches = this.getMatchingTableRows(index, table, normalizedTerm);
-		const rows = matches.slice(start, end).map(rowIndex => table.rows[rowIndex]);
+		const rowIndices = sortTableRowIndices(table, matches, sort);
+		const rows = rowIndices.slice(start, end).map(rowIndex => table.rows[rowIndex]);
 
 		return {
 			rows,
@@ -290,7 +296,10 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 						const hdu = document.documentData.hdus[hduIndex];
 						let preview;
 						try {
-							preview = await loadImagePreview(document.documentData.filePath, hdu);
+							const imageRequest = readImagePreviewRequest(message.args);
+							preview = hdu.dimensions.length >= 2
+								? await loadImageSlicePreview(document.documentData.filePath, hdu, imageRequest)
+								: await loadImagePreview(document.documentData.filePath, hdu);
 						} catch (error) {
 							throw rewriteImagePreviewError(error, hdu);
 						}
@@ -302,8 +311,32 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 							defaultScaleMode: preview.defaultScaleMode,
 							defaultStretch: preview.defaultStretch,
 							wcs: preview.wcs,
+							displayAxes: preview.displayAxes,
+							sliceAxes: preview.sliceAxes,
+							collapse: preview.collapse,
 						};
 						break;
+				}
+				case 'getSpectrumPreview': {
+					const hduIndex = readHduIndex(message.args);
+					const hdu = document.documentData.hdus[hduIndex];
+					const spectrum = await loadSpectrumPreview(
+						document.documentData.filePath,
+						hdu,
+						readSpectrumPreviewRequest(message.args)
+					);
+					result = {
+						axis: spectrum.axis,
+						axisMeta: spectrum.axisMeta,
+						axisValues: toArrayBuffer(new Uint8Array(spectrum.axisValues.buffer, spectrum.axisValues.byteOffset, spectrum.axisValues.byteLength)),
+						values: toArrayBuffer(new Uint8Array(spectrum.values.buffer, spectrum.values.byteOffset, spectrum.values.byteLength)),
+						x: spectrum.x,
+						y: spectrum.y,
+						mode: spectrum.mode,
+						radius: spectrum.radius,
+						sampleCount: spectrum.sampleCount,
+					};
+					break;
 				}
 				case 'getTableMeta': {
 					const hduIndex = readHduIndex(message.args);
@@ -315,7 +348,8 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 					const page = readPage(message.args);
 					const pageSize = readPageSize(message.args);
 					const searchTerm = typeof message.args?.searchTerm === 'string' ? message.args.searchTerm : '';
-					result = await document.getTablePage(hduIndex, page, pageSize, searchTerm);
+					const sort = readTableSort(message.args);
+					result = await document.getTablePage(hduIndex, page, pageSize, searchTerm, sort);
 					break;
 				}
 				default:
@@ -420,6 +454,95 @@ function readHduIndex(args: Record<string, any> | undefined): number {
 	return hduIndex;
 }
 
+function readImagePreviewRequest(args: Record<string, any> | undefined): ImagePreviewRequest {
+	const request: ImagePreviewRequest = {};
+	if (typeof args?.xAxis !== 'undefined') {
+		request.xAxis = readOptionalAxis(args.xAxis, 'xAxis');
+	}
+	if (typeof args?.yAxis !== 'undefined') {
+		request.yAxis = readOptionalAxis(args.yAxis, 'yAxis');
+	}
+	if (args?.slices && typeof args.slices === 'object') {
+		const slices: Record<number, number> = {};
+		for (const [axisKey, value] of Object.entries(args.slices)) {
+			const axis = Number(axisKey);
+			if (!Number.isInteger(axis) || axis < 0 || typeof value !== 'number' || !Number.isInteger(value)) {
+				throw new Error('Image slice indexes must be integer values keyed by axis.');
+			}
+			slices[axis] = value;
+		}
+		request.slices = slices;
+	}
+	if (typeof args?.collapse !== 'undefined' && args.collapse !== null) {
+		const collapse = args.collapse;
+		if (
+			typeof collapse !== 'object' ||
+			typeof collapse.axis !== 'number' ||
+			typeof collapse.start !== 'number' ||
+			typeof collapse.end !== 'number' ||
+			(collapse.method !== 'sum' && collapse.method !== 'mean' && collapse.method !== 'median')
+		) {
+			throw new Error('A valid image collapse request is required.');
+		}
+		request.collapse = {
+			axis: collapse.axis,
+			start: collapse.start,
+			end: collapse.end,
+			method: collapse.method,
+		};
+	}
+	return request;
+}
+
+function readSpectrumPreviewRequest(args: Record<string, any> | undefined): SpectrumPreviewRequest {
+	const x = args?.x;
+	const y = args?.y;
+	if (typeof x !== 'number' || !Number.isInteger(x) || typeof y !== 'number' || !Number.isInteger(y)) {
+		throw new Error('Valid spectrum pixel coordinates are required.');
+	}
+	const request: SpectrumPreviewRequest = {
+		x,
+		y,
+	};
+	if (typeof args?.xAxis !== 'undefined') {
+		request.xAxis = readOptionalAxis(args.xAxis, 'xAxis');
+	}
+	if (typeof args?.yAxis !== 'undefined') {
+		request.yAxis = readOptionalAxis(args.yAxis, 'yAxis');
+	}
+	if (typeof args?.spectralAxis !== 'undefined') {
+		request.spectralAxis = readOptionalAxis(args.spectralAxis, 'spectralAxis');
+	}
+	if (args?.mode === 'single' || args?.mode === 'circular') {
+		request.mode = args.mode;
+	}
+	if (typeof args?.radius !== 'undefined') {
+		if (typeof args.radius !== 'number' || !Number.isFinite(args.radius)) {
+			throw new Error('A valid spectrum radius is required.');
+		}
+		request.radius = args.radius;
+	}
+	if (args?.slices && typeof args.slices === 'object') {
+		const slices: Record<number, number> = {};
+		for (const [axisKey, value] of Object.entries(args.slices)) {
+			const axis = Number(axisKey);
+			if (!Number.isInteger(axis) || axis < 0 || typeof value !== 'number' || !Number.isInteger(value)) {
+				throw new Error('Spectrum slice indexes must be integer values keyed by axis.');
+			}
+			slices[axis] = value;
+		}
+		request.slices = slices;
+	}
+	return request;
+}
+
+function readOptionalAxis(value: unknown, label: string): number {
+	if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+		throw new Error(`A valid ${label} is required.`);
+	}
+	return value;
+}
+
 function readPage(args: Record<string, any> | undefined): number {
 	const page = args?.page;
 	if (typeof page !== 'number' || !Number.isInteger(page) || page < 0) {
@@ -434,6 +557,26 @@ function readPageSize(args: Record<string, any> | undefined): number {
 		throw new Error('A valid page size is required.');
 	}
 	return pageSize;
+}
+
+function readTableSort(args: Record<string, any> | undefined): TableSortRequest | null {
+	const sort = args?.sort;
+	if (typeof sort === 'undefined' || sort === null) {
+		return null;
+	}
+	if (
+		typeof sort !== 'object' ||
+		typeof sort.columnIndex !== 'number' ||
+		!Number.isInteger(sort.columnIndex) ||
+		sort.columnIndex < 0 ||
+		(sort.direction !== 'asc' && sort.direction !== 'desc')
+	) {
+		throw new Error('A valid table sort request is required.');
+	}
+	return {
+		columnIndex: sort.columnIndex,
+		direction: sort.direction,
+	};
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {

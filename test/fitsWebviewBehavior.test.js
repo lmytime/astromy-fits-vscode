@@ -1,0 +1,688 @@
+const assert = require('assert');
+const { readFileSync } = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+async function run() {
+  await testHeaderShowsToggleHint();
+  await testSingleDataHduIsSelectedAndTopPanelCollapsed();
+  await testSingleHduIsCollapsed();
+  await testMultipleDataHdusRemainExpanded();
+  await testTableSummaryAndPageSizeSwapPositions();
+  await testTableHeaderClickRequestsSort();
+  await testCubeSpectrumPanelReplacesTopCubeControls();
+  await testSpectrumToolbarUsesRadiusAndAxisRangeOnly();
+  await testSpectrumAxisUsesAutoUnitsAndCanSwitchFrame();
+  await testSpectrumClickRequestsSelectedSlice();
+  await testSpectrumSliceScrollButtonsStepSelectedSlice();
+  await testSpectrumHoverShowsAxisValue();
+}
+
+async function testHeaderShowsToggleHint() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [imageHdu(0, true)],
+  });
+
+  assert(harness.nodes.title.innerHTML.includes('title-toggle-icon'));
+  assert.strictEqual(harness.nodes.title.attributes.title, 'Toggle HDU tree and header');
+}
+
+async function testSingleDataHduIsSelectedAndTopPanelCollapsed() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [
+      imageHdu(0, false),
+      imageHdu(1, true),
+    ],
+  });
+
+  assert(harness.nodes.topContainer.classList.contains('collapsed'));
+  assert(harness.nodes.dividerHorizontal.classList.contains('collapsed'));
+  assert.strictEqual(selectedHduIndex(harness), 1);
+}
+
+async function testSingleHduIsCollapsed() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [imageHdu(0, true)],
+  });
+
+  assert(harness.nodes.topContainer.classList.contains('collapsed'));
+  assert.strictEqual(selectedHduIndex(harness), 0);
+}
+
+async function testMultipleDataHdusRemainExpanded() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [
+      imageHdu(0, true),
+      imageHdu(1, true),
+    ],
+  });
+
+  assert(!harness.nodes.topContainer.classList.contains('collapsed'));
+  assert.strictEqual(selectedHduIndex(harness), 0);
+}
+
+async function testTableSummaryAndPageSizeSwapPositions() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [tableHdu(0)],
+  });
+
+  const controls = harness.nodes.tablePane.querySelectorAll('.table-controls')[0];
+  assert(controls, 'Expected table controls to render');
+  assert.strictEqual(controls.children[1].className, 'table-summary');
+  assert.strictEqual(controls.children[4].tagName, 'SELECT');
+}
+
+async function testTableHeaderClickRequestsSort() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [tableHdu(0)],
+  });
+
+  const headerButton = harness.nodes.tablePane.querySelectorAll('.table-sort-button')[1];
+  assert(headerButton, 'Expected sortable table header button to render');
+  headerButton.click();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const tablePageRequests = harness.requests.filter((request) => request.method === 'getTablePage');
+  const latestRequest = tablePageRequests[tablePageRequests.length - 1];
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(latestRequest.args.sort)), {
+    columnIndex: 1,
+    direction: 'asc',
+  });
+
+  headerButton.click();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const nextTablePageRequests = harness.requests.filter((request) => request.method === 'getTablePage');
+  const nextRequest = nextTablePageRequests[nextTablePageRequests.length - 1];
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(nextRequest.args.sort)), {
+    columnIndex: 1,
+    direction: 'desc',
+  });
+}
+
+async function testCubeSpectrumPanelReplacesTopCubeControls() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [cubeHduWithSingletonAxis(0)],
+  });
+
+  const topCubeControls = harness.nodes.imagePane.querySelectorAll('.cube-controls')[0];
+  assert(topCubeControls.classList.contains('hidden'), 'Expected top cube dimension controls to stay hidden');
+  assert.strictEqual(harness.nodes.imagePane.querySelectorAll('.cube-axis-row').length, 0);
+
+  const spectrumPanel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-panel')[0];
+  assert(spectrumPanel, 'Expected cube spectrum panel to render');
+  assert(!spectrumPanel.classList.contains('hidden'), 'Expected cube spectrum panel to be visible');
+
+  const spectrumRequests = harness.requests.filter((request) => request.method === 'getSpectrumPreview');
+  assert(spectrumRequests.length > 0, 'Expected cube preview to request a spectrum');
+  const latestRequest = spectrumRequests[spectrumRequests.length - 1];
+  assert.strictEqual(latestRequest.args.spectralAxis, 3);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(latestRequest.args.slices, '2'), false);
+}
+
+async function testSpectrumToolbarUsesRadiusAndAxisRangeOnly() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [cubeHduWithSingletonAxis(0)],
+  });
+
+  assert.strictEqual(harness.nodes.imagePane.querySelectorAll('.cube-spectrum-mode').length, 0);
+  assert.strictEqual(harness.nodes.imagePane.querySelectorAll('.cube-spectrum-collapse-method').length, 0);
+  const radiusInput = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-radius')[0];
+  assert(radiusInput, 'Expected spectrum radius input');
+  assert.strictEqual(radiusInput.min, '0');
+  const radiusField = harness.nodes.imagePane.querySelectorAll('.cube-field')
+    .find((field) => collectText(field).includes('Aperture Radius'));
+  assert(radiusField, 'Expected Aperture Radius label');
+  const rangeInputs = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-axis-bound');
+  assert.strictEqual(rangeInputs.length, 2);
+  assert.strictEqual(rangeInputs[0].value, '228.00');
+  assert.strictEqual(rangeInputs[1].value, '233.00');
+}
+
+async function testSpectrumAxisUsesAutoUnitsAndCanSwitchFrame() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [cubeHduWithSingletonAxis(0)],
+  });
+
+  const axisLabel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-axis-label')[0];
+  assert(axisLabel, 'Expected spectrum axis label');
+  assert.strictEqual(axisLabel.textContent, 'Frequency [GHz]');
+
+  const canvas = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-canvas')[0];
+  assert(canvas.drawnTexts.includes('Frequency [GHz]'), `Expected GHz canvas label, got ${canvas.drawnTexts.join(', ')}`);
+
+  const frameButtons = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-frame-button');
+  assert.strictEqual(frameButtons.length, 1);
+  assert.strictEqual(frameButtons[0].textContent, 'λν');
+  frameButtons[0].click();
+
+  const nextAxisLabel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-axis-label')[0];
+  assert.strictEqual(nextAxisLabel.textContent, 'Wavelength [mm]');
+  const rangeInputs = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-axis-bound');
+  assert.strictEqual(rangeInputs[0].value, '1.29');
+  assert.strictEqual(rangeInputs[1].value, '1.31');
+}
+
+async function testSpectrumClickRequestsSelectedSlice() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [cubeHduWithSingletonAxis(0)],
+  });
+
+  const spectrumCanvas = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-canvas')[0];
+  assert(spectrumCanvas, 'Expected spectrum canvas to render');
+  spectrumCanvas.listeners.pointerdown({
+    clientX: 280,
+    pointerId: 1,
+    preventDefault() {},
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const imageRequests = harness.requests.filter((request) => request.method === 'getImagePreview');
+  const latestImageRequest = imageRequests[imageRequests.length - 1];
+  assert.strictEqual(latestImageRequest.args.slices['3'], 5);
+  assert.strictEqual(latestImageRequest.args.collapse, null);
+
+  const sliceLabel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-collapse-label')[0];
+  assert.strictEqual(sliceLabel.textContent, 'slice ID 5');
+}
+
+async function testSpectrumSliceScrollButtonsStepSelectedSlice() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [cubeHduWithSingletonAxis(0)],
+  });
+
+  const spectrumCanvas = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-canvas')[0];
+  spectrumCanvas.listeners.pointerdown({
+    clientX: 280,
+    pointerId: 1,
+    preventDefault() {},
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  let scrollButtons = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-slice-scroll-button');
+  assert.strictEqual(scrollButtons.length, 2);
+  scrollButtons[0].click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const imageRequests = harness.requests.filter((request) => request.method === 'getImagePreview');
+  const previousImageRequest = imageRequests[imageRequests.length - 1];
+  assert.strictEqual(previousImageRequest.args.slices['3'], 4);
+  let sliceLabel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-collapse-label')[0];
+  assert.strictEqual(sliceLabel.textContent, 'slice ID 4');
+
+  scrollButtons = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-slice-scroll-button');
+  assert.strictEqual(scrollButtons.length, 2);
+  scrollButtons[1].click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  sliceLabel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-collapse-label')[0];
+  assert.strictEqual(sliceLabel.textContent, 'slice ID 5');
+}
+
+async function testSpectrumHoverShowsAxisValue() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [cubeHduWithSingletonAxis(0)],
+  });
+
+  const spectrumCanvas = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-canvas')[0];
+  spectrumCanvas.listeners.pointermove({
+    clientX: 150,
+    pointerId: 1,
+  });
+
+  const hoverReadout = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-hover-readout')[0];
+  assert(hoverReadout, 'Expected spectrum hover readout');
+  assert(hoverReadout.textContent.includes('230.00 GHz'), `Unexpected hover readout: ${hoverReadout.textContent}`);
+  assert(hoverReadout.textContent.includes('slice ID 2'), `Unexpected hover readout: ${hoverReadout.textContent}`);
+}
+
+function createHarness() {
+  const listeners = new Map();
+  const requests = [];
+  const nodes = {
+    title: new TestElement('div', 'title'),
+    leftContainer: new TestElement('div', 'left-container'),
+    rightContainer: new TestElement('div', 'right-container'),
+    bottomMeta: new TestElement('div', 'data-meta'),
+    dataPlaceholder: new TestElement('div', 'data-placeholder'),
+    imagePane: new TestElement('div', 'image-pane'),
+    tablePane: new TestElement('div', 'table-pane'),
+    topContainer: new TestElement('div', 'top-container'),
+    dividerHorizontal: new TestElement('div', null, 'divider-horizontal'),
+    dividerVertical: new TestElement('div', null, 'divider-vertical'),
+  };
+  const document = {
+    body: new TestElement('body'),
+    createElement: (tagName) => new TestElement(tagName),
+    createTextNode: (text) => new TestTextNode(text),
+    querySelector: (selector) => {
+      switch (selector) {
+        case '.title': return nodes.title;
+        case '.left-container': return nodes.leftContainer;
+        case '.right-container': return nodes.rightContainer;
+        case '.data-meta': return nodes.bottomMeta;
+        case '.data-placeholder': return nodes.dataPlaceholder;
+        case '.image-pane': return nodes.imagePane;
+        case '.table-pane': return nodes.tablePane;
+        case '.top-container': return nodes.topContainer;
+        default: return null;
+      }
+    },
+    getElementById: (id) => {
+      switch (id) {
+        case 'divider-horizontal': return nodes.dividerHorizontal;
+        case 'divider-vertical': return nodes.dividerVertical;
+        default: return null;
+      }
+    },
+    addEventListener: () => {},
+  };
+  const window = {
+    SimpleFitsImagePreview: class {
+      clear() {}
+      resize() {}
+      setImage() {}
+      setLoading() {}
+    },
+    addEventListener: (type, handler) => {
+      const existing = listeners.get(type) || [];
+      existing.push(handler);
+      listeners.set(type, existing);
+    },
+    clearTimeout,
+    setTimeout,
+  };
+  const vscode = {
+    postMessage(message) {
+      if (message.type !== 'request') {
+        return;
+      }
+      requests.push(message);
+      setTimeout(() => {
+        const result = buildRpcResult(message);
+        dispatchWindowMessage(listeners, {
+          data: {
+            type: 'response',
+            body: {
+              requestId: message.requestId,
+              result,
+            },
+          },
+        });
+      }, 0);
+    },
+  };
+
+  const context = {
+    acquireVsCodeApi: () => vscode,
+    document,
+    window,
+    console,
+    setTimeout,
+    clearTimeout,
+    Float32Array,
+    Float64Array,
+    ArrayBuffer,
+    Number,
+  };
+  context.global = context;
+  vm.createContext(context);
+  const source = readFileSync(path.join(__dirname, '..', 'media', 'fitsFile.js'), 'utf8');
+  vm.runInContext(source, context, { filename: 'fitsFile.js' });
+
+  return {
+    nodes,
+    requests,
+    init: async ({ hdus }) => {
+      await dispatchWindowMessage(listeners, {
+        data: {
+          type: 'init',
+          body: {
+            manifest: {
+              fileSize: 1024,
+              hduCount: hdus.length,
+              hdus,
+            },
+            config: {
+              defaultTablePageSize: 50,
+              tablePageSizes: [50],
+            },
+          },
+        },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    },
+  };
+}
+
+async function dispatchWindowMessage(listeners, event) {
+  const handlers = listeners.get('message') || [];
+  await Promise.all(handlers.map((handler) => handler(event)));
+}
+
+function buildRpcResult(message) {
+  switch (message.method) {
+    case 'getHeaderCards':
+      return ['SIMPLE  =                    T'];
+    case 'getTableMeta':
+      return {
+        columns: [
+          { index: 1, name: 'ID', unit: '', format: '', dtype: 'int32' },
+          { index: 2, name: 'Flux', unit: 'microJansky', format: '', dtype: 'float32' },
+        ],
+        totalRows: 2,
+      };
+    case 'getTablePage':
+      return {
+        rows: [['2', '0.2'], ['1', '1.5']],
+        page: message.args.page,
+        pageSize: message.args.pageSize,
+        totalRows: 2,
+        totalMatchedRows: 2,
+      };
+    case 'getSpectrumPreview':
+      return {
+        axis: message.args.spectralAxis,
+        axisMeta: { index: message.args.spectralAxis, size: 6, label: `NAXIS${message.args.spectralAxis + 1} FREQ [Hz]`, ctype: 'FREQ', cunit: 'Hz' },
+        axisValues: new Float64Array([228e9, 229e9, 230e9, 231e9, 232e9, 233e9]).buffer,
+        values: new Float32Array([1, 2, 3, 4, 5, 6]).buffer,
+        x: message.args.x,
+        y: message.args.y,
+        mode: message.args.mode,
+        radius: message.args.radius,
+        sampleCount: 1,
+      };
+    default:
+      return {
+        width: 1,
+        height: 1,
+        pixels: new Float32Array([1]).buffer,
+        scaleModes: { zscale: [0, 1] },
+        defaultScaleMode: 'zscale',
+        defaultStretch: 'linear',
+        wcs: null,
+      };
+  }
+}
+
+function selectedHduIndex(harness) {
+  const selected = harness.nodes.leftContainer.querySelectorAll('tr')
+    .find((row) => row.classList.contains('selected'));
+  return selected ? Number(selected.dataset.index) : -1;
+}
+
+function imageHdu(index, hasData) {
+  return {
+    index,
+    type: index === 0 ? 'PRIMARY' : 'IMAGE',
+    kind: 'image',
+    extName: index === 0 ? undefined : `EXT${index}`,
+    dimensions: hasData ? [1, 1] : [],
+    axes: hasData
+      ? [
+        { index: 0, fitsIndex: 1, size: 1, label: 'NAXIS1' },
+        { index: 1, fitsIndex: 2, size: 1, label: 'NAXIS2' },
+      ]
+      : [],
+    bitpix: hasData ? -32 : undefined,
+    hasData,
+    dataByteLength: hasData ? 4 : 0,
+  };
+}
+
+function tableHdu(index) {
+  return {
+    index,
+    type: index === 0 ? 'PRIMARY' : 'BINTABLE',
+    kind: 'table',
+    extName: index === 0 ? undefined : `EXT${index}`,
+    dimensions: [8, 2],
+    axes: [],
+    bitpix: 8,
+    hasData: true,
+    dataByteLength: 16,
+  };
+}
+
+function cubeHduWithSingletonAxis(index) {
+  return {
+    index,
+    type: index === 0 ? 'PRIMARY' : 'IMAGE',
+    kind: 'image',
+    extName: index === 0 ? undefined : `EXT${index}`,
+    dimensions: [4, 5, 1, 6],
+    axes: [
+      { index: 0, fitsIndex: 1, size: 4, label: 'NAXIS1', ctype: 'RA---TAN' },
+      { index: 1, fitsIndex: 2, size: 5, label: 'NAXIS2', ctype: 'DEC--TAN' },
+      { index: 2, fitsIndex: 3, size: 1, label: 'NAXIS3' },
+      { index: 3, fitsIndex: 4, size: 6, label: 'NAXIS4', ctype: 'FREQ' },
+    ],
+    bitpix: -32,
+    hasData: true,
+    dataByteLength: 4 * 5 * 6 * 4,
+  };
+}
+
+class TestClassList {
+  constructor(owner, initialClassName = '') {
+    this.owner = owner;
+    this.names = new Set(initialClassName ? initialClassName.split(/\s+/).filter(Boolean) : []);
+  }
+
+  add(...names) {
+    names.forEach((name) => this.names.add(name));
+    this._sync();
+  }
+
+  remove(...names) {
+    names.forEach((name) => this.names.delete(name));
+    this._sync();
+  }
+
+  toggle(name, force) {
+    const shouldAdd = typeof force === 'boolean' ? force : !this.names.has(name);
+    if (shouldAdd) {
+      this.names.add(name);
+    } else {
+      this.names.delete(name);
+    }
+    this._sync();
+    return shouldAdd;
+  }
+
+  contains(name) {
+    return this.names.has(name);
+  }
+
+  setFromString(value) {
+    this.names = new Set(value ? value.split(/\s+/).filter(Boolean) : []);
+    this._sync();
+  }
+
+  _sync() {
+    this.owner._className = Array.from(this.names).join(' ');
+  }
+}
+
+class TestElement {
+  constructor(tagName, className = '', id = '') {
+    this.tagName = tagName.toUpperCase();
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.attributes = {};
+    this.listeners = {};
+    this.value = '';
+    this.type = '';
+    this.disabled = false;
+    this.clientWidth = 300;
+    this.clientHeight = 160;
+    this._className = className || '';
+    this.id = id;
+    this.classList = new TestClassList(this, this._className);
+    this._textContent = '';
+    this._innerHTML = '';
+  }
+
+  get className() {
+    return this._className;
+  }
+
+  set className(value) {
+    this.classList.setFromString(value);
+  }
+
+  get innerHTML() {
+    return this._innerHTML;
+  }
+
+  set innerHTML(value) {
+    this._innerHTML = String(value);
+    this.children = [];
+  }
+
+  get textContent() {
+    return this._textContent;
+  }
+
+  set textContent(value) {
+    this._textContent = String(value);
+  }
+
+  get firstChild() {
+    return this.children[0] || null;
+  }
+
+  append(...children) {
+    children.forEach((child) => this.appendChild(child));
+  }
+
+  appendChild(child) {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  insertBefore(child, reference) {
+    child.parentNode = this;
+    const index = this.children.indexOf(reference);
+    if (index === -1) {
+      this.children.push(child);
+    } else {
+      this.children.splice(index, 0, child);
+    }
+    return child;
+  }
+
+  addEventListener(type, handler) {
+    this.listeners[type] = handler;
+  }
+
+  getBoundingClientRect() {
+    return {
+      left: 0,
+      right: this.clientWidth,
+      top: 0,
+      bottom: this.clientHeight,
+      width: this.clientWidth,
+      height: this.clientHeight,
+    };
+  }
+
+  click() {
+    if (this.listeners.click) {
+      this.listeners.click({ currentTarget: this });
+    }
+  }
+
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
+  }
+
+  contains(target) {
+    if (!target) {
+      return false;
+    }
+    if (target === this) {
+      return true;
+    }
+    return this.children.some((child) => child instanceof TestElement && child.contains(target));
+  }
+
+  querySelectorAll(selector) {
+    const matches = [];
+    const visit = (node) => {
+      if (node instanceof TestElement) {
+        if (
+          selector === node.tagName.toLowerCase() ||
+          (selector.startsWith('.') && node.classList.contains(selector.slice(1)))
+        ) {
+          matches.push(node);
+        }
+        node.children.forEach(visit);
+      }
+    };
+    this.children.forEach(visit);
+    return matches;
+  }
+
+  getContext() {
+    if (this.tagName !== 'CANVAS') {
+      return null;
+    }
+    if (!this.context2d) {
+      this.drawnTexts = [];
+      this.context2d = {
+        clearRect: () => {},
+        fillRect: () => {},
+        strokeRect: () => {},
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        stroke: () => {},
+        save: () => {},
+        restore: () => {},
+        translate: () => {},
+        rotate: () => {},
+        setTransform: () => {},
+        fillText: (text) => {
+          this.drawnTexts.push(String(text));
+        },
+      };
+    }
+    this.drawnTexts = [];
+    return this.context2d;
+  }
+}
+
+class TestTextNode {
+  constructor(text) {
+    this.textContent = String(text);
+  }
+}
+
+function collectText(node) {
+  if (!node) {
+    return '';
+  }
+  const ownText = node.textContent || '';
+  const childText = Array.isArray(node.children)
+    ? node.children.map((child) => collectText(child)).join('')
+    : '';
+  return `${ownText}${childText}`;
+}
+
+run().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});
