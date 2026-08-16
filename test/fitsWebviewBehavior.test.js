@@ -16,6 +16,81 @@ async function run() {
   await testSpectrumClickRequestsSelectedSlice();
   await testSpectrumSliceScrollButtonsStepSelectedSlice();
   await testSpectrumHoverShowsAxisValue();
+  await testEmptyPrimaryIsSkippedForTheInitialSelection();
+  await testCompressedImageHduExplainsItself();
+  await testHeaderPanelOffersCopyAndMatchCount();
+  await testFourDCubeExposesItsExtraAxis();
+}
+
+// Without a control for the 4th (usually Stokes) axis, planes 1..n of that axis are unreachable:
+// _sanitizeCubeState pins it to 0 and the spectrum panel only owns the spectral axis.
+async function testFourDCubeExposesItsExtraAxis() {
+  const harness = createHarness();
+  await harness.init({ hdus: [fourDCubeHdu(0)] });
+
+  const inputs = harness.nodes.imagePane.querySelectorAll('.cube-extra-axis-input');
+  assert.strictEqual(inputs.length, 1, 'expected one control for the non-display, non-spectral axis');
+  assert.strictEqual(inputs[0].max, '3', 'the Stokes axis has 4 planes');
+
+  const field = harness.nodes.imagePane.querySelectorAll('.cube-field')
+    .find((node) => collectText(node).includes('STOKES'));
+  assert(field, 'the extra axis control should be labelled with its CTYPE');
+
+  inputs[0].value = '2';
+  inputs[0].listeners.change();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const imageRequests = harness.requests.filter((request) => request.method === 'getImagePreview');
+  const latest = imageRequests[imageRequests.length - 1];
+  assert.strictEqual(latest.args.slices['3'], 2, 'changing the control must re-request that plane');
+}
+
+// A multi-extension file (JWST/HST style) starts with an empty primary HDU. Selecting it would
+// greet the user with "No preview is available".
+async function testEmptyPrimaryIsSkippedForTheInitialSelection() {
+  const harness = createHarness();
+  await harness.init({
+    hdus: [
+      imageHdu(0, false),
+      imageHdu(1, true),
+      imageHdu(2, true),
+    ],
+  });
+
+  assert.strictEqual(selectedHduIndex(harness), 1);
+  assert(!harness.nodes.topContainer.classList.contains('collapsed'));
+}
+
+async function testCompressedImageHduExplainsItself() {
+  const harness = createHarness();
+  const compressed = tableHdu(1);
+  compressed.compressedImage = { dimensions: [4200, 4100], bitpix: -32, algorithm: 'RICE_1' };
+  await harness.init({ hdus: [imageHdu(0, false), compressed] });
+
+  const text = harness.nodes.dataPlaceholder.textContent;
+  assert(text.includes('tile-compressed'), `expected a compressed-image notice, got: ${text}`);
+  assert(text.includes('4200x4100'), 'the real image shape should be reported');
+  assert(text.includes('RICE_1'), 'the compression algorithm should be reported');
+  assert(!harness.nodes.dataPlaceholder.classList.contains('hidden'));
+
+  // The HDU tree should show the image shape too, not the tile table's own NAXIS.
+  const rows = harness.nodes.leftContainer.querySelectorAll('tr');
+  const compressedRow = rows.find((row) => row.querySelectorAll('td')[0]?.textContent === '1');
+  const cells = compressedRow.querySelectorAll('td').map((cell) => cell.textContent);
+  assert.strictEqual(cells[2], 'image (compressed)');
+  assert.strictEqual(cells[3], '4200x4100');
+}
+
+async function testHeaderPanelOffersCopyAndMatchCount() {
+  const harness = createHarness();
+  await harness.init({ hdus: [imageHdu(0, true)] });
+
+  const buttons = harness.nodes.rightContainer.querySelectorAll('button');
+  assert(buttons.some((button) => button.textContent === 'Copy'), 'header panel should offer a Copy action');
+  const counters = harness.nodes.rightContainer.querySelectorAll('span')
+    .filter((node) => node.classList.contains('header-match-count'));
+  assert.strictEqual(counters.length, 1);
+  assert.strictEqual(counters[0].textContent, '1 cards');
 }
 
 async function testHeaderShowsToggleHint() {
@@ -451,6 +526,25 @@ function tableHdu(index) {
     bitpix: 8,
     hasData: true,
     dataByteLength: 16,
+  };
+}
+
+function fourDCubeHdu(index) {
+  return {
+    index,
+    type: index === 0 ? 'PRIMARY' : 'IMAGE',
+    kind: 'image',
+    extName: index === 0 ? undefined : `EXT${index}`,
+    dimensions: [16, 16, 8, 4],
+    axes: [
+      { index: 0, fitsIndex: 1, size: 16, label: 'NAXIS1', ctype: 'RA---SIN' },
+      { index: 1, fitsIndex: 2, size: 16, label: 'NAXIS2', ctype: 'DEC--SIN' },
+      { index: 2, fitsIndex: 3, size: 8, label: 'NAXIS3', ctype: 'FREQ', cunit: 'Hz' },
+      { index: 3, fitsIndex: 4, size: 4, label: 'NAXIS4', ctype: 'STOKES' },
+    ],
+    bitpix: -32,
+    hasData: true,
+    dataByteLength: 16 * 16 * 8 * 4 * 4,
   };
 }
 
