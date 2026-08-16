@@ -123,9 +123,11 @@ export interface SpectrumAxisMeta {
 }
 
 export interface LinearCelestialWcs {
-	frame: 'ICRS';
+	/** Reference frame claimed by the header (RADESYS/RADECSYS/EQUINOX), e.g. ICRS or FK5. */
+	frame: string;
 	unit: 'deg';
-	projection: 'TAN' | 'LINEAR';
+	/** Three-letter CTYPE projection code (TAN, SIN, ARC, ...) or 'LINEAR' when absent. */
+	projection: string;
 	crpix: [number, number];
 	crval: [number, number];
 	cd: [[number, number], [number, number]];
@@ -1920,9 +1922,9 @@ function extractCelestialWcsForAxes(header: Record<string, any>, xAxis: number, 
 		return null;
 	}
 
-	const projection = readAxisCtype(header, raAxis).includes('TAN') && readAxisCtype(header, decAxis).includes('TAN') ? 'TAN' : 'LINEAR';
+	const projection = readProjectionCode(header, raAxis, decAxis);
 	return {
-		frame: 'ICRS',
+		frame: readCelestialFrame(header),
 		unit: 'deg',
 		projection,
 		crpix: [header[`CRPIX${xAxis + 1}`], header[`CRPIX${yAxis + 1}`]],
@@ -2001,9 +2003,10 @@ function computeCdMatrix(header: Record<string, any>): [[number, number], [numbe
 		typeof header.PC2_1 === 'number' ||
 		typeof header.PC2_2 === 'number'
 	) {
+		// CDi_j = CDELTi * PCi_j, so each row is scaled by its own CDELT.
 		return [
-			[pc11 * cdelt1, pc12 * cdelt2],
-			[pc21 * cdelt1, pc22 * cdelt2],
+			[pc11 * cdelt1, pc12 * cdelt1],
+			[pc21 * cdelt2, pc22 * cdelt2],
 		];
 	}
 
@@ -2015,6 +2018,36 @@ function computeCdMatrix(header: Record<string, any>): [[number, number], [numbe
 		[cdelt1 * cos, -cdelt2 * sin],
 		[cdelt1 * sin, cdelt2 * cos],
 	];
+}
+
+/**
+ * Report the frame the header actually claims instead of asserting ICRS. FK4/B1950 headers are
+ * still common in archival data and differ from ICRS by roughly half a degree.
+ */
+/**
+ * CTYPE values look like 'RA---SIN' / 'DEC--SIN'; the trailing three characters are the
+ * projection code. Reporting the real code lets the viewer deproject properly instead of
+ * treating everything that is not TAN as a plain linear offset.
+ */
+function readProjectionCode(header: Record<string, any>, raAxis: number, decAxis: number): string {
+	const raCode = readAxisCtype(header, raAxis).split('-').filter(Boolean).pop() ?? '';
+	const decCode = readAxisCtype(header, decAxis).split('-').filter(Boolean).pop() ?? '';
+	if (raCode && raCode === decCode && raCode !== 'RA' && decCode !== 'DEC') {
+		return raCode;
+	}
+	return 'LINEAR';
+}
+
+function readCelestialFrame(header: Record<string, any>): string {
+	const declared = cleanHeaderString(header.RADESYS) ?? cleanHeaderString(header.RADECSYS);
+	if (declared) {
+		return declared.toUpperCase();
+	}
+	const equinox = asNumber(header.EQUINOX) ?? asNumber(header.EPOCH);
+	if (typeof equinox === 'number') {
+		return equinox >= 1984 ? 'FK5' : 'FK4';
+	}
+	return 'ICRS';
 }
 
 function readAxisCtype(header: Record<string, any>, axis: number): string {

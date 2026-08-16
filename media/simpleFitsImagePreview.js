@@ -351,11 +351,8 @@
             }
             const imageX = (offsetX - this.offsetX) / this.zoom;
             const imageYFromTop = (offsetY - this.offsetY) / this.zoom;
-            const pixelX = Math.floor(imageX);
-            const pixelYFromTop = Math.floor(imageYFromTop);
-            const pixelY = this.imageState.height - 1 - pixelYFromTop;
-            const xCoord = imageX + 1;
-            const yCoord = this.imageState.height - imageYFromTop;
+            const { pixelX, pixelY, pixelYFromTop, xCoord, yCoord } =
+                toFitsCoordinates(imageX, imageYFromTop, this.imageState.height);
 
             if (
                 pixelX < 0 ||
@@ -665,6 +662,46 @@
         return value.toFixed(6);
     }
 
+    function formatRaSexagesimal(degrees) {
+        if (!Number.isFinite(degrees)) {
+            return 'NaN';
+        }
+        // Carry rounding up through the sexagesimal places so 23:59:59.9999 never prints as
+        // "23:59:60.000".
+        let totalSeconds = (((degrees % 360) + 360) % 360) / 15 * 3600;
+        totalSeconds = Math.round(totalSeconds * 1000) / 1000;
+        if (totalSeconds >= 86400) {
+            totalSeconds -= 86400;
+        }
+        const hours = Math.floor(totalSeconds / 3600);
+        const minutes = Math.floor((totalSeconds - hours * 3600) / 60);
+        const seconds = totalSeconds - hours * 3600 - minutes * 60;
+        return `${pad2(hours)}:${pad2(minutes)}:${padSeconds(seconds, 3)}`;
+    }
+
+    function formatDecSexagesimal(degrees) {
+        if (!Number.isFinite(degrees)) {
+            return 'NaN';
+        }
+        // Take the sign before splitting: a declination of -0.5 deg is "-00:30:00.00", and
+        // deriving the sign from the (zero) degree part would silently drop it.
+        const sign = degrees < 0 ? '-' : '+';
+        let totalArcseconds = Math.round(Math.abs(degrees) * 3600 * 100) / 100;
+        const wholeDegrees = Math.floor(totalArcseconds / 3600);
+        const arcminutes = Math.floor((totalArcseconds - wholeDegrees * 3600) / 60);
+        const arcseconds = totalArcseconds - wholeDegrees * 3600 - arcminutes * 60;
+        return `${sign}${pad2(wholeDegrees)}:${pad2(arcminutes)}:${padSeconds(arcseconds, 2)}`;
+    }
+
+    function pad2(value) {
+        return String(value).padStart(2, '0');
+    }
+
+    function padSeconds(value, digits) {
+        const text = value.toFixed(digits);
+        return value < 10 ? `0${text}` : text;
+    }
+
     function formatCursorCoordinate(value) {
         if (!Number.isFinite(value)) {
             return 'NaN';
@@ -674,6 +711,24 @@
 
     function clamp(value, minimum, maximum) {
         return Math.min(maximum, Math.max(minimum, value));
+    }
+
+    /**
+     * Map a position in display-image space (x rightwards, y downwards from the top, both in
+     * units of one image pixel) to array indices and to FITS pixel coordinates.
+     *
+     * FITS rows run bottom-up and its coordinates are 1-based and refer to pixel *centres*, so
+     * the centre of array element 0 is coordinate 1.0 — display position 0.5, not 0.
+     */
+    function toFitsCoordinates(imageX, imageYFromTop, height) {
+        const pixelYFromTop = Math.floor(imageYFromTop);
+        return {
+            pixelX: Math.floor(imageX),
+            pixelYFromTop,
+            pixelY: height - 1 - pixelYFromTop,
+            xCoord: imageX + 0.5,
+            yCoord: height - imageYFromTop + 0.5,
+        };
     }
 
     function computeWorldCoordinates(wcs, xCoord, yCoord) {
@@ -687,18 +742,29 @@
         const etaDeg = wcs.cd[1][0] * dx + wcs.cd[1][1] * dy;
 
         if (wcs.projection === 'TAN') {
-            return projectTan(wcs.crval[0], wcs.crval[1], xiDeg, etaDeg);
+            return projectTan(wcs.crval[0], wcs.crval[1], xiDeg, etaDeg, wcs.frame);
         }
 
+        const zenithal = projectZenithal(wcs.projection, wcs.crval[0], wcs.crval[1], xiDeg, etaDeg, wcs.frame);
+        if (zenithal) {
+            return zenithal;
+        }
+
+        // Unrecognised projection: fall back to a tangent-plane approximation. RA degrees are
+        // compressed by cos(dec), so the offset has to be divided by it — adding xi straight to
+        // RA is wrong by (1/cos(dec) - 1) across the whole field.
+        const decDeg = wcs.crval[1] + etaDeg;
+        const cosDec = Math.cos(decDeg * (Math.PI / 180));
         return {
-            raDeg: normalizeDegrees(wcs.crval[0] + xiDeg),
-            decDeg: wcs.crval[1] + etaDeg,
-            frame: 'ICRS',
+            raDeg: normalizeDegrees(wcs.crval[0] + (Math.abs(cosDec) > 1e-9 ? xiDeg / cosDec : xiDeg)),
+            decDeg,
+            frame: wcs.frame || 'ICRS',
             unit: 'deg',
+            approximate: true,
         };
     }
 
-    function projectTan(ra0Deg, dec0Deg, xiDeg, etaDeg) {
+    function projectTan(ra0Deg, dec0Deg, xiDeg, etaDeg, frame) {
         const ra0 = ra0Deg * (Math.PI / 180);
         const dec0 = dec0Deg * (Math.PI / 180);
         const xi = xiDeg * (Math.PI / 180);
@@ -713,7 +779,56 @@
         return {
             raDeg: normalizeDegrees(ra * (180 / Math.PI)),
             decDeg: dec * (180 / Math.PI),
-            frame: 'ICRS',
+            frame: frame || 'ICRS',
+            unit: 'deg',
+        };
+    }
+
+    // Native latitude as a function of the radial distance from the reference point, per
+    // Calabretta & Greisen (2002). Each of these zenithal projections has a closed-form inverse.
+    const ZENITHAL_INVERSE_RADIUS = {
+        SIN: (radius) => (radius <= 1 ? Math.acos(radius) : Number.NaN),
+        ARC: (radius) => Math.PI / 2 - radius,
+        STG: (radius) => Math.PI / 2 - 2 * Math.atan(radius / 2),
+        ZEA: (radius) => (radius <= 2 ? Math.PI / 2 - 2 * Math.asin(radius / 2) : Number.NaN),
+        AZP: null,
+    };
+
+    function projectZenithal(projection, ra0Deg, dec0Deg, xiDeg, etaDeg, frame) {
+        const inverse = ZENITHAL_INVERSE_RADIUS[projection];
+        if (typeof inverse !== 'function') {
+            return null;
+        }
+
+        const toRadians = Math.PI / 180;
+        const xi = xiDeg * toRadians;
+        const eta = etaDeg * toRadians;
+        const radius = Math.hypot(xi, eta);
+        const theta = inverse(radius);
+        if (!Number.isFinite(theta)) {
+            return null;
+        }
+
+        // Native longitude, measured from the -eta axis. The rotation to celestial coordinates
+        // is taken relative to the native pole, which for zenithal projections sits at
+        // LONPOLE = 180 deg whenever the reference point is not the celestial pole.
+        const phi = radius === 0 ? 0 : Math.atan2(xi, -eta);
+        const deltaPhi = phi - Math.PI;
+        const dec0 = dec0Deg * toRadians;
+        const sinTheta = Math.sin(theta);
+        const cosTheta = Math.cos(theta);
+        const cosDeltaPhi = Math.cos(deltaPhi);
+
+        const dec = Math.asin(sinTheta * Math.sin(dec0) + cosTheta * Math.cos(dec0) * cosDeltaPhi);
+        const ra = ra0Deg * toRadians + Math.atan2(
+            -cosTheta * Math.sin(deltaPhi),
+            sinTheta * Math.cos(dec0) - cosTheta * Math.sin(dec0) * cosDeltaPhi,
+        );
+
+        return {
+            raDeg: normalizeDegrees(ra / toRadians),
+            decDeg: dec / toRadians,
+            frame: frame || 'ICRS',
             unit: 'deg',
         };
     }
@@ -786,4 +901,12 @@
     };
 
     window.SimpleFitsImagePreview = SimpleFitsImagePreview;
+    // Exposed for tests: the coordinate math is the part worth checking against a reference
+    // implementation, and it is otherwise unreachable from outside the class.
+    window.__fitsCoordinates = {
+        toFitsCoordinates,
+        computeWorldCoordinates,
+        formatRaSexagesimal,
+        formatDecSexagesimal,
+    };
 }());
