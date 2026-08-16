@@ -234,6 +234,10 @@ footer a {
     width: 64px;
 }
 
+.table-export-button {
+    white-space: nowrap;
+}
+
 .header-match-count {
     color: var(--vscode-descriptionForeground);
     font-size: 11px;

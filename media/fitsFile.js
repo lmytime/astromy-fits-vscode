@@ -696,7 +696,36 @@
                 ? `Matches ${visibleStart}-${visibleEnd} of ${state.totalMatchedRows} • Page ${state.page + 1}/${pageCount}`
                 : `Rows ${visibleStart}-${visibleEnd} of ${state.totalRows} • Page ${state.page + 1}/${pageCount}`;
 
-            controls.append(filterInput, summary, prevButton, nextButton, pageSizeSelect);
+            const exportButton = createActionButton('Export CSV', async () => {
+                if (exportButton.disabled) {
+                    return;
+                }
+                const previousLabel = exportButton.textContent;
+                exportButton.disabled = true;
+                exportButton.textContent = 'Exporting...';
+                try {
+                    const outcome = await this.rpc.request('exportTableCsv', {
+                        hduIndex: index,
+                        searchTerm: state.filterTerm,
+                        sort: state.sort,
+                    });
+                    exportButton.textContent = outcome && outcome.saved
+                        ? `Saved ${outcome.rowCount.toLocaleString()} rows`
+                        : previousLabel;
+                } catch (error) {
+                    exportButton.textContent = error instanceof Error ? error.message : 'Export failed';
+                } finally {
+                    exportButton.disabled = false;
+                    window.setTimeout(() => { exportButton.textContent = previousLabel; }, 2500);
+                }
+            });
+            exportButton.classList.add('table-export-button');
+            exportButton.title = state.filterTerm
+                ? 'Export the matching rows, in the current sort order, as CSV'
+                : 'Export all rows, in the current sort order, as CSV';
+            exportButton.disabled = !columns.length;
+
+            controls.append(filterInput, summary, prevButton, nextButton, pageSizeSelect, exportButton);
             wrapper.appendChild(controls);
 
             const scrollArea = document.createElement('div');

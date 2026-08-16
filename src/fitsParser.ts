@@ -160,12 +160,21 @@ export interface TableColumn {
 	zero?: number;
 }
 
+/**
+ * A loaded table, kept as the raw bytes it occupies on disk. Rows are decoded on demand: turning
+ * every cell into a string up front cost 5-13x the file size in heap on the catalogues in
+ * exampleFiles/, which does not scale to the large ones.
+ */
 export interface TablePreviewData {
 	columns: TableColumn[];
-	rows: string[][];
-	searchIndex: string[];
 	totalRows: number;
+	rowLength: number;
+	isAsciiTable: boolean;
+	bytes: Buffer;
 }
+
+/** Largest table this previewer will load into memory. */
+export const MAX_TABLE_BYTES = 512 * 1024 * 1024;
 
 export type TableSortDirection = 'asc' | 'desc';
 
@@ -344,40 +353,61 @@ export async function loadTablePreview(filePath: string, hdu: HduManifest): Prom
 		if (rowLength <= 0 || rowCount <= 0 || fieldCount <= 0) {
 			return {
 				columns: [],
-				rows: [],
-				searchIndex: [],
 				totalRows: rowCount,
+				rowLength,
+				isAsciiTable: hdu.isAsciiTable,
+				bytes: Buffer.alloc(0),
 			};
 		}
 
-		const columns = buildTableColumns(header, hdu.isAsciiTable);
-		const tableBytes = await readBytes(fileHandle, hdu.dataOffset, hdu.dataByteLength);
-		if (tableBytes.byteLength < hdu.dataByteLength) {
-			throw new Error(`Unexpected end of file while reading HDU ${hdu.index} table data.`);
+		// Only the fixed-length rows are needed; PCOUNT covers the variable-length heap, which
+		// this previewer does not display.
+		const rowBytesTotal = rowLength * rowCount;
+		if (rowBytesTotal > MAX_TABLE_BYTES) {
+			throw new Error(
+				`This table is too large for the built-in preview (${rowCount.toLocaleString()} rows, `
+				+ `${humanByteSize(rowBytesTotal)}). The limit is ${humanByteSize(MAX_TABLE_BYTES)}.`
+			);
 		}
 
-		const rows: string[][] = [];
-		const searchIndex: string[] = [];
-		for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
-			const rowStart = rowIndex * rowLength;
-			const row = parseTableRow(tableBytes.subarray(rowStart, rowStart + rowLength), columns, hdu.isAsciiTable);
-			rows.push(row);
-			searchIndex.push(row.join(' \u241f ').toLowerCase());
+		const columns = buildTableColumns(header, hdu.isAsciiTable);
+		const tableBytes = await readBytes(fileHandle, hdu.dataOffset, rowBytesTotal);
+		if (tableBytes.byteLength < rowBytesTotal) {
+			throw new Error(`Unexpected end of file while reading HDU ${hdu.index} table data.`);
 		}
 
 		return {
 			columns,
-			rows,
-			searchIndex,
 			totalRows: rowCount,
+			rowLength,
+			isAsciiTable: hdu.isAsciiTable,
+			bytes: tableBytes,
 		};
 	} finally {
 		await fileHandle.close();
 	}
 }
 
+/** Decode a single row into its display strings. */
+export function readTableRow(table: TablePreviewData, rowIndex: number): string[] {
+	if (rowIndex < 0 || rowIndex >= table.totalRows || !table.rowLength) {
+		return [];
+	}
+	const start = rowIndex * table.rowLength;
+	return parseTableRow(
+		table.bytes.subarray(start, start + table.rowLength),
+		table.columns,
+		table.isAsciiTable
+	);
+}
+
+/** Lowercased text of a row, used for the free-text row filter. */
+export function readTableRowText(table: TablePreviewData, rowIndex: number): string {
+	return readTableRow(table, rowIndex).join(' \u241f ').toLowerCase();
+}
+
 export function sortTableRowIndices(
-	table: Pick<TablePreviewData, 'rows'>,
+	getCell: (rowIndex: number, columnIndex: number) => string,
 	rowIndices: number[],
 	sort: TableSortRequest | null | undefined
 ): number[] {
@@ -386,12 +416,19 @@ export function sortTableRowIndices(
 	}
 
 	const directionMultiplier = sort.direction === 'desc' ? -1 : 1;
+	// Decode the sort column once per row rather than on every comparison: a comparison sort does
+	// O(n log n) comparisons but only needs O(n) cell reads.
+	const keys = new Map<number, string>();
+	for (const rowIndex of rowIndices) {
+		keys.set(rowIndex, getCell(rowIndex, sort.columnIndex) ?? '');
+	}
+
 	return rowIndices
 		.map((rowIndex, originalIndex) => ({ rowIndex, originalIndex }))
 		.sort((left, right) => {
 			const result = compareTableCellValues(
-				table.rows[left.rowIndex]?.[sort.columnIndex] ?? '',
-				table.rows[right.rowIndex]?.[sort.columnIndex] ?? '',
+				keys.get(left.rowIndex) ?? '',
+				keys.get(right.rowIndex) ?? '',
 				directionMultiplier
 			);
 			if (result !== 0) {
@@ -400,6 +437,39 @@ export function sortTableRowIndices(
 			return left.originalIndex - right.originalIndex;
 		})
 		.map(entry => entry.rowIndex);
+}
+
+/** RFC 4180: quote a field only when it contains a delimiter, a quote, or a newline. */
+export function escapeCsvField(value: string): string {
+	if (!/[",\r\n]/.test(value)) {
+		return value;
+	}
+	return `"${value.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Render selected rows as CSV. Column units are folded into the header so the export carries
+ * them; multi-element cells keep their `[a, b, c]` form and get quoted, so the row stays one
+ * CSV field rather than silently widening the table.
+ */
+export function buildTableCsv(table: TablePreviewData, rowIndices: number[]): string {
+	const lines: string[] = [
+		table.columns
+			.map(column => escapeCsvField(column.unit ? `${column.name} [${column.unit}]` : column.name))
+			.join(','),
+	];
+
+	for (const rowIndex of rowIndices) {
+		lines.push(readTableRow(table, rowIndex).map(escapeCsvField).join(','));
+	}
+	// Trailing newline so the file ends cleanly for line-oriented tools.
+	return `${lines.join('\r\n')}\r\n`;
+}
+
+function humanByteSize(bytes: number): string {
+	const units = ['B', 'KB', 'MB', 'GB'];
+	const exponent = Math.min(units.length - 1, Math.floor(Math.log(Math.max(1, bytes)) / Math.log(1024)));
+	return `${(bytes / Math.pow(1024, exponent)).toFixed(exponent ? 1 : 0)} ${units[exponent]}`;
 }
 
 function compareTableCellValues(left: string, right: string, directionMultiplier: number): number {

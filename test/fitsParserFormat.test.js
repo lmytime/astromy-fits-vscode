@@ -25,6 +25,115 @@ async function run() {
   await testBufferedReaderRefillsItsWindow();
   await testUnsignedAndScaledColumnsUseTzeroTscal();
   await testZeroLengthAxisMeansNoData();
+  await testCsvExportQuotesWhatItMust();
+  await testOversizedTableIsRefusedWithAClearMessage();
+}
+
+// CSV must survive a round trip through a real parser: multi-element cells contain commas and
+// would otherwise widen the row, and a quote inside a value has to be doubled.
+async function testCsvExportQuotesWhatItMust() {
+  const rowLength = 20;
+  const row = Buffer.alloc(rowLength, 0x20);
+  row.write('say "hi", ok', 0, 'ascii');
+  row.writeFloatBE(1.5, 12);
+  row.writeFloatBE(2.5, 16);
+
+  await withBinTable(
+    {
+      rowLength,
+      rowCount: 1,
+      fieldCount: 2,
+      columns: [
+        ['TTYPE1', "'NOTE    '"], ['TFORM1', "'12A     '"],
+        ['TTYPE2', "'FLUX    '"], ['TFORM2', "'2E      '"], ['TUNIT2', "'Jy      '"],
+      ],
+      rows: row,
+    },
+    async (filePath, manifest) => {
+      const table = await parser.loadTablePreview(filePath, manifest.hdus[1]);
+      const csv = parser.buildTableCsv(table, [0]);
+      const lines = csv.split('\r\n');
+
+      assert.strictEqual(lines[0], 'NOTE,FLUX [Jy]', 'units belong in the header');
+      assert.strictEqual(lines[1], '"say ""hi"", ok","[1.5, 2.5]"');
+      assert.strictEqual(lines[2], '', 'the file should end with a newline');
+
+      assert.deepStrictEqual(parseCsv(csv), [
+        ['NOTE', 'FLUX [Jy]'],
+        ['say "hi", ok', '[1.5, 2.5]'],
+      ]);
+    }
+  );
+}
+
+// A table larger than the preview budget must fail with something a user can act on rather than
+// exhausting the extension host.
+async function testOversizedTableIsRefusedWithAClearMessage() {
+  assert.strictEqual(typeof parser.MAX_TABLE_BYTES, 'number');
+  const rowLength = 8;
+  const rowCount = Math.ceil(parser.MAX_TABLE_BYTES / rowLength) + 1;
+
+  await withWorkspace(async (workspace) => {
+    const filePath = path.join(workspace, 'huge.fits');
+    // Declare an enormous table without writing one: the guard must trip before any read.
+    const primary = buildHeader([['SIMPLE', 'T'], ['BITPIX', '8'], ['NAXIS', '0'], ['EXTEND', 'T']]);
+    const tableHeader = buildHeader([
+      ['XTENSION', "'BINTABLE'"], ['BITPIX', '8'], ['NAXIS', '2'],
+      ['NAXIS1', String(rowLength)], ['NAXIS2', String(rowCount)],
+      ['PCOUNT', '0'], ['GCOUNT', '1'], ['TFIELDS', '1'],
+      ['TTYPE1', "'VALUE   '"], ['TFORM1', "'D       '"],
+    ]);
+    writeFileSync(filePath, Buffer.concat([primary, tableHeader]));
+
+    const manifest = await parser.scanFitsManifest(filePath);
+    await assert.rejects(
+      () => parser.loadTablePreview(filePath, manifest.hdus[1]),
+      /too large for the built-in preview/
+    );
+  });
+}
+
+/** Minimal RFC 4180 reader, used to confirm the export parses back to the original values. */
+function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (quoted) {
+      if (character === '"') {
+        if (text[index + 1] === '"') {
+          field += '"';
+          index += 1;
+        } else {
+          quoted = false;
+        }
+      } else {
+        field += character;
+      }
+      continue;
+    }
+    if (character === '"') {
+      quoted = true;
+    } else if (character === ',') {
+      row.push(field);
+      field = '';
+    } else if (character === '\r' && text[index + 1] === '\n') {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = '';
+      index += 1;
+    } else {
+      field += character;
+    }
+  }
+  if (field || row.length) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
 }
 
 // TZEROn is how FITS spells "unsigned": TFORM 'I' with TZERO 32768 is uint16. Ignoring it makes
@@ -55,7 +164,8 @@ async function testUnsignedAndScaledColumnsUseTzeroTscal() {
     },
     async (filePath, manifest) => {
       const table = await parser.loadTablePreview(filePath, manifest.hdus[1]);
-      assert.deepStrictEqual(table.rows[0], ['32767', '65535', '0', '8', '4']);
+      const row0 = parser.readTableRow(table, 0);
+      assert.deepStrictEqual(row0, ['32767', '65535', '0', '8', '4']);
     }
   );
 }
@@ -259,12 +369,13 @@ async function testVariableLengthAndBitColumnsKeepRowAlignment() {
     { rowLength, rowCount: 1, fieldCount: 4, columns, rows: row },
     async (filePath, manifest) => {
       const table = await parser.loadTablePreview(filePath, manifest.hdus[1]);
+      const row0 = parser.readTableRow(table, 0);
       const widthSum = table.columns.reduce((total, column) => total + column.byteWidth, 0);
       assert.strictEqual(widthSum, rowLength, 'field widths must add up to NAXIS1');
-      assert.strictEqual(table.rows[0][0], '1.5');
-      assert.strictEqual(table.rows[0][1], '[12 values]');
-      assert.strictEqual(table.rows[0][2], '101000001');
-      assert.strictEqual(table.rows[0][3], '4242', 'the column after a P descriptor must stay aligned');
+      assert.strictEqual(row0[0], '1.5');
+      assert.strictEqual(row0[1], '[12 values]');
+      assert.strictEqual(row0[2], '101000001');
+      assert.strictEqual(row0[3], '4242', 'the column after a P descriptor must stay aligned');
     }
   );
 }
@@ -284,7 +395,8 @@ async function testCharacterColumnsDropNulPadding() {
     },
     async (filePath, manifest) => {
       const table = await parser.loadTablePreview(filePath, manifest.hdus[1]);
-      assert.strictEqual(table.rows[0][0], 'f182m');
+      const row0 = parser.readTableRow(table, 0);
+      assert.strictEqual(row0[0], 'f182m');
     }
   );
 }
@@ -310,7 +422,8 @@ async function testAsciiTableUsesTbcol() {
     },
     async (filePath, manifest) => {
       const table = await parser.loadTablePreview(filePath, manifest.hdus[1]);
-      assert.deepStrictEqual(table.rows[0], ['ALPHA', 'BETA']);
+      const row0 = parser.readTableRow(table, 0);
+      assert.deepStrictEqual(row0, ['ALPHA', 'BETA']);
     }
   );
 }

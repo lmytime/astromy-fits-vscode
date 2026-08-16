@@ -1,12 +1,12 @@
 import * as vscode from 'vscode';
 import { Disposable, disposeAll } from './dispose';
 import { getNonce } from './util';
-import { loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
+import { buildTableCsv, loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, readTableRow, readTableRowText, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
 
 const DEFAULT_TABLE_PAGE_SIZE = 50;
 const TABLE_PAGE_SIZES = [50, 100, 200, 500];
 
-type RequestMethod = 'getHeaderCards' | 'getImagePreview' | 'getSpectrumPreview' | 'getTableMeta' | 'getTablePage';
+type RequestMethod = 'getHeaderCards' | 'getImagePreview' | 'getSpectrumPreview' | 'getTableMeta' | 'getTablePage' | 'exportTableCsv';
 
 interface RequestMessage {
 	type: 'request';
@@ -127,13 +127,13 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 
 		if (!normalizedTerm) {
 			this.tableSearchCache.delete(index);
-			const rowIndices = sortTableRowIndices(
+			const rowIndices = this.orderTableRows(
 				table,
-				Array.from({ length: table.rows.length }, (_, rowIndex) => rowIndex),
+				Array.from({ length: table.totalRows }, (_, rowIndex) => rowIndex),
 				sort
 			);
 			return {
-				rows: rowIndices.slice(start, end).map(rowIndex => table.rows[rowIndex]),
+				rows: rowIndices.slice(start, end).map(rowIndex => readTableRow(table, rowIndex)),
 				page,
 				pageSize,
 				totalRows: table.totalRows,
@@ -142,8 +142,8 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		}
 
 		const matches = this.getMatchingTableRows(index, table, normalizedTerm);
-		const rowIndices = sortTableRowIndices(table, matches, sort);
-		const rows = rowIndices.slice(start, end).map(rowIndex => table.rows[rowIndex]);
+		const rowIndices = this.orderTableRows(table, matches, sort);
+		const rows = rowIndices.slice(start, end).map(rowIndex => readTableRow(table, rowIndex));
 
 		return {
 			rows,
@@ -152,6 +152,22 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 			totalRows: table.totalRows,
 			totalMatchedRows: matches.length,
 		};
+	}
+
+	/**
+	 * Row indices for a table in the order the user is currently looking at it: the active
+	 * filter applied, then the active sort.
+	 */
+	public async getOrderedRowIndices(index: number, searchTerm: string, sort: TableSortRequest | null): Promise<{
+		table: TablePreviewData;
+		rowIndices: number[];
+	}> {
+		const table = await this.getTablePreview(index);
+		const normalizedTerm = searchTerm.trim().toLowerCase();
+		const base = normalizedTerm
+			? this.getMatchingTableRows(index, table, normalizedTerm)
+			: Array.from({ length: table.totalRows }, (_, rowIndex) => rowIndex);
+		return { table, rowIndices: this.orderTableRows(table, base, sort) };
 	}
 
 	private getHdu(index: number): HduManifest {
@@ -188,18 +204,29 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		return promise;
 	}
 
+	/**
+	 * Sorting only ever needs one column, so decode that column rather than whole rows. The
+	 * resulting order is cached because paging through a sorted table would otherwise re-sort
+	 * every row on each page turn.
+	 */
+	private orderTableRows(table: TablePreviewData, rowIndices: number[], sort: TableSortRequest | null): number[] {
+		return sortTableRowIndices(
+			(rowIndex, columnIndex) => readTableRow(table, rowIndex)[columnIndex] ?? '',
+			rowIndices,
+			sort
+		);
+	}
+
 	private getMatchingTableRows(index: number, table: TablePreviewData, term: string): number[] {
 		const cached = this.tableSearchCache.get(index);
-		let sourceIndices: number[];
-		if (cached && term.startsWith(cached.term)) {
-			sourceIndices = cached.matches;
-		} else {
-			sourceIndices = Array.from({ length: table.searchIndex.length }, (_, rowIndex) => rowIndex);
-		}
+		// Narrowing an existing search only has to scan the rows that already matched.
+		const sourceIndices = cached && term.startsWith(cached.term)
+			? cached.matches
+			: Array.from({ length: table.totalRows }, (_, rowIndex) => rowIndex);
 
 		const matches: number[] = [];
 		for (const rowIndex of sourceIndices) {
-			if (table.searchIndex[rowIndex].includes(term)) {
+			if (readTableRowText(table, rowIndex).includes(term)) {
 				matches.push(rowIndex);
 			}
 		}
@@ -354,6 +381,13 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 					result = await document.getTablePage(hduIndex, page, pageSize, searchTerm, sort);
 					break;
 				}
+				case 'exportTableCsv': {
+					const hduIndex = readHduIndex(message.args);
+					const searchTerm = typeof message.args?.searchTerm === 'string' ? message.args.searchTerm : '';
+					const sort = readTableSort(message.args);
+					result = await this.exportTableCsv(document, hduIndex, searchTerm, sort);
+					break;
+				}
 				default:
 					throw new Error(`Unsupported request method: ${message.method}`);
 			}
@@ -369,6 +403,41 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 				error: errorMessage,
 			});
 		}
+	}
+
+	/**
+	 * Write the table out as CSV, exactly as the user currently has it filtered and sorted.
+	 * The destination comes from the standard save dialog, so nothing is written anywhere the
+	 * user has not chosen.
+	 */
+	private async exportTableCsv(
+		document: FitsDocument,
+		hduIndex: number,
+		searchTerm: string,
+		sort: TableSortRequest | null
+	): Promise<{ saved: boolean; path?: string; rowCount?: number }> {
+		const { table, rowIndices } = await document.getOrderedRowIndices(hduIndex, searchTerm, sort);
+		if (!table.columns.length) {
+			throw new Error(`HDU ${hduIndex} has no table columns to export.`);
+		}
+
+		const hdu = readHdu(document, hduIndex);
+		const baseName = document.documentData.fileName.replace(/\.[^.]+$/, '');
+		const suggestedName = `${baseName}_hdu${hduIndex}${hdu.extName ? `_${sanitizeFileNamePart(hdu.extName)}` : ''}.csv`;
+		const target = await vscode.window.showSaveDialog({
+			defaultUri: vscode.Uri.joinPath(getDefaultExportDirectory(document.uri), suggestedName),
+			// eslint-disable-next-line @typescript-eslint/naming-convention -- the key is the UI label
+			filters: { 'CSV files': ['csv'] },
+			saveLabel: 'Export CSV',
+			title: `Export HDU ${hduIndex} to CSV`,
+		});
+		if (!target) {
+			return { saved: false };
+		}
+
+		const csv = buildTableCsv(table, rowIndices);
+		await vscode.workspace.fs.writeFile(target, Buffer.from(csv, 'utf8'));
+		return { saved: true, path: target.fsPath, rowCount: rowIndices.length };
 	}
 
 	private getHtmlForWebview(webview: vscode.Webview): string {
@@ -587,6 +656,14 @@ function readTableSort(args: Record<string, any> | undefined): TableSortRequest 
 		columnIndex: sort.columnIndex,
 		direction: sort.direction,
 	};
+}
+
+function getDefaultExportDirectory(uri: vscode.Uri): vscode.Uri {
+	return vscode.Uri.joinPath(uri, '..');
+}
+
+function sanitizeFileNamePart(value: string): string {
+	return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
