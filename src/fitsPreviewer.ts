@@ -256,9 +256,10 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 		};
 		webviewPanel.webview.html = this.getHtmlForWebview(webviewPanel.webview);
 
-		webviewPanel.webview.onDidReceiveMessage(async (message: unknown) => {
+		const messageSubscription = webviewPanel.webview.onDidReceiveMessage(async (message: unknown) => {
 			await this.onMessage(document, webviewPanel, message);
 		});
+		webviewPanel.onDidDispose(() => messageSubscription.dispose());
 	}
 
 	private async onMessage(document: FitsDocument, panel: vscode.WebviewPanel, message: unknown): Promise<void> {
@@ -387,7 +388,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 				<meta charset="UTF-8">
 				<meta
 					http-equiv="Content-Security-Policy"
-					content="default-src 'none'; img-src ${webview.cspSource} blob: data:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource} blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src ${webview.cspSource} blob: data:; worker-src ${webview.cspSource} blob:; child-src ${webview.cspSource} blob:; font-src ${webview.cspSource} data:;"
+					content="default-src 'none'; img-src ${webview.cspSource} blob: data:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${webview.cspSource} data:;"
 				>
 				<meta name="viewport" content="width=device-width, initial-scale=1.0">
 
