@@ -488,9 +488,11 @@ export async function loadSpectrumPreview(
 		const normalized = normalizeSpectrumPreviewRequest(hdu, headerBlock.header, request);
 		const bytesPerPixel = Math.abs(hdu.bitpix) / 8;
 		const values = new Float32Array(normalized.dimensions[normalized.spectralAxis]);
+		const reader = new BufferedFileReader(fileHandle);
 		for (let spectralIndex = 0; spectralIndex < values.length; spectralIndex += 1) {
 			values[spectralIndex] = await readSpectrumValue(
 				fileHandle,
+				reader,
 				hdu,
 				headerBlock.header,
 				normalized,
@@ -599,6 +601,7 @@ function normalizeSpectrumPreviewRequest(
 
 async function readSpectrumValue(
 	fileHandle: FileHandle,
+	reader: BufferedFileReader,
 	hdu: HduManifest,
 	header: Record<string, any>,
 	request: NormalizedSpectrumPreviewRequest,
@@ -644,7 +647,7 @@ async function readSpectrumValue(
 		coords[request.spectralAxis] = spectralIndex;
 		for (let x = row.xStart; x <= row.xEnd; x += 1) {
 			coords[request.xAxis] = x;
-			const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+			const value = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
 			if (Number.isFinite(value)) {
 				total += value;
 				count += 1;
@@ -757,15 +760,15 @@ async function readImageSlicePixels(
 	const pixels = new Float32Array(pixelCount);
 	const bytesPerPixel = Math.abs(hdu.bitpix!) / 8;
 
+	const reader = new BufferedFileReader(fileHandle);
+
 	if (request.collapse) {
 		if ((request.collapse.method === 'sum' || request.collapse.method === 'mean') && request.xAxis === 0) {
 			return readCollapsedRows(fileHandle, hdu, header, request, bytesPerPixel);
 		}
-		for (let y = 0; y < request.height; y += 1) {
-			for (let x = 0; x < request.width; x += 1) {
-				pixels[y * request.width + x] = await readCollapsedPixel(fileHandle, hdu, header, request, x, y, bytesPerPixel);
-			}
-		}
+		await forEachSlicePixel(request, async (x, y) => {
+			pixels[y * request.width + x] = await readCollapsedPixel(reader, hdu, header, request, x, y, bytesPerPixel);
+		});
 		return pixels;
 	}
 
@@ -785,15 +788,39 @@ async function readImageSlicePixels(
 		return pixels;
 	}
 
+	const coords = buildBaseCoordinates(request);
+	await forEachSlicePixel(request, async (x, y) => {
+		coords[request.xAxis] = x;
+		coords[request.yAxis] = y;
+		pixels[y * request.width + x] = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
+	});
+	return pixels;
+}
+
+/**
+ * Visit every pixel of the requested slice, walking the display axis with the *larger* storage
+ * stride on the outside. That keeps the inner loop inside one buffered window instead of
+ * jumping megabytes between neighbouring samples.
+ */
+async function forEachSlicePixel(
+	request: NormalizedImageSliceRequest,
+	visit: (x: number, y: number) => Promise<void>
+): Promise<void> {
+	const strideX = computeAxisStride(request.dimensions, request.xAxis);
+	const strideY = computeAxisStride(request.dimensions, request.yAxis);
+	if (strideX > strideY) {
+		for (let x = 0; x < request.width; x += 1) {
+			for (let y = 0; y < request.height; y += 1) {
+				await visit(x, y);
+			}
+		}
+		return;
+	}
 	for (let y = 0; y < request.height; y += 1) {
 		for (let x = 0; x < request.width; x += 1) {
-			const coords = buildBaseCoordinates(request);
-			coords[request.xAxis] = x;
-			coords[request.yAxis] = y;
-			pixels[y * request.width + x] = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+			await visit(x, y);
 		}
 	}
-	return pixels;
 }
 
 async function readCollapsedRows(
@@ -844,7 +871,7 @@ async function readCollapsedRows(
 }
 
 async function readCollapsedPixel(
-	fileHandle: FileHandle,
+	reader: BufferedFileReader,
 	hdu: HduManifest,
 	header: Record<string, any>,
 	request: NormalizedImageSliceRequest,
@@ -862,7 +889,7 @@ async function readCollapsedPixel(
 		let count = 0;
 		for (let index = collapse.start; index <= collapse.end; index += 1) {
 			coords[collapse.axis] = index;
-			const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+			const value = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
 			if (Number.isFinite(value)) {
 				total += value;
 				count += 1;
@@ -877,7 +904,7 @@ async function readCollapsedPixel(
 	const values: number[] = [];
 	for (let index = collapse.start; index <= collapse.end; index += 1) {
 		coords[collapse.axis] = index;
-		const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+		const value = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
 		if (Number.isFinite(value)) {
 			values.push(value);
 		}
@@ -890,7 +917,7 @@ async function readCollapsedPixel(
 }
 
 async function readPixel(
-	fileHandle: FileHandle,
+	reader: BufferedFileReader,
 	hdu: HduManifest,
 	header: Record<string, any>,
 	dimensions: number[],
@@ -898,11 +925,20 @@ async function readPixel(
 	bytesPerPixel: number
 ): Promise<number> {
 	const byteOffset = hdu.dataOffset + computeLinearPixelOffset(coords, dimensions) * bytesPerPixel;
-	const bytes = await readBytes(fileHandle, byteOffset, bytesPerPixel);
+	const bytes = await reader.read(byteOffset, bytesPerPixel);
 	if (bytes.byteLength < bytesPerPixel) {
 		throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
 	}
 	return decodeImagePixel(bytes, 0, hdu.bitpix!, header);
+}
+
+/** Distance in pixels between consecutive elements along `axis` in FITS storage order. */
+function computeAxisStride(dimensions: number[], axis: number): number {
+	let stride = 1;
+	for (let index = 0; index < axis; index += 1) {
+		stride *= Math.max(1, dimensions[index]);
+	}
+	return stride;
 }
 
 function buildBaseCoordinates(request: NormalizedImageSliceRequest): number[] {
@@ -1179,6 +1215,38 @@ async function readHeaderBlock(
 	return undefined;
 }
 
+/**
+ * Serves small reads out of a sliding window instead of issuing one syscall per pixel.
+ *
+ * Slice and collapse extraction walk the cube along an axis that is not contiguous in FITS
+ * storage, so the naive path performed width*height reads. Buffering a window turns the common
+ * cases (transposed display axes, position-velocity cuts) back into a handful of bulk reads.
+ */
+export class BufferedFileReader {
+	private buffer: Buffer | null = null;
+	private bufferStart = 0;
+	private bufferEnd = 0;
+
+	constructor(
+		private readonly fileHandle: FileHandle,
+		private readonly windowSize = 1 << 21
+	) { }
+
+	public async read(start: number, length: number): Promise<Buffer> {
+		if (length > this.windowSize) {
+			return readBytes(this.fileHandle, start, length);
+		}
+		if (!this.buffer || start < this.bufferStart || start + length > this.bufferEnd) {
+			const chunk = await readBytes(this.fileHandle, start, this.windowSize);
+			this.buffer = chunk;
+			this.bufferStart = start;
+			this.bufferEnd = start + chunk.byteLength;
+		}
+		const offset = start - this.bufferStart;
+		return this.buffer.subarray(offset, Math.min(offset + length, this.buffer.byteLength));
+	}
+}
+
 async function readBytes(fileHandle: FileHandle, start: number, length: number): Promise<Buffer> {
 	const buffer = Buffer.alloc(length);
 	let bytesRemaining = length;
@@ -1378,6 +1446,52 @@ function padToBlock(size: number): number {
 	return remainder === 0 ? size : size + (BLOCK_SIZE - remainder);
 }
 
+interface PixelScaling {
+	bscale: number;
+	bzero: number;
+	blank: number | undefined;
+	applyScaling: boolean;
+}
+
+function readPixelScaling(header: Record<string, any>, bitpix: number): PixelScaling {
+	const bscale = typeof header.BSCALE === 'number' ? header.BSCALE : 1;
+	const bzero = typeof header.BZERO === 'number' ? header.BZERO : 0;
+	// BLANK only has meaning for integer images; for floating point data the standard uses NaN.
+	const blank = bitpix > 0 && typeof header.BLANK === 'number' ? header.BLANK : undefined;
+	return {
+		bscale,
+		bzero,
+		blank,
+		applyScaling: bscale !== 1 || bzero !== 0,
+	};
+}
+
+function readRawPixel(view: DataView, offset: number, bitpix: number): number {
+	switch (bitpix) {
+		case 8:
+			return view.getUint8(offset);
+		case 16:
+			return view.getInt16(offset, false);
+		case 32:
+			return view.getInt32(offset, false);
+		case 64:
+			return Number(view.getBigInt64(offset, false));
+		case -32:
+			return view.getFloat32(offset, false);
+		case -64:
+			return view.getFloat64(offset, false);
+		default:
+			throw new Error(`Unsupported BITPIX ${bitpix} for image preview.`);
+	}
+}
+
+function applyPixelScaling(value: number, scaling: PixelScaling): number {
+	if (typeof scaling.blank === 'number' && value === scaling.blank) {
+		return Number.NaN;
+	}
+	return scaling.applyScaling ? value * scaling.bscale + scaling.bzero : value;
+}
+
 function decodeImagePixels(
 	bytes: Buffer,
 	bitpix: number,
@@ -1385,10 +1499,14 @@ function decodeImagePixels(
 	pixelCount: number
 ): Float32Array {
 	const pixels = new Float32Array(pixelCount);
+	// Hoist the DataView and the BSCALE/BZERO/BLANK lookups out of the loop; rebuilding them per
+	// pixel dominated the cost of every image, slice and collapse read.
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const scaling = readPixelScaling(header, bitpix);
+	const bytesPerPixel = Math.abs(bitpix) / 8;
 
 	for (let index = 0; index < pixelCount; index += 1) {
-		const offset = index * Math.abs(bitpix / 8);
-		pixels[index] = decodeImagePixel(bytes, offset, bitpix, header);
+		pixels[index] = applyPixelScaling(readRawPixel(view, index * bytesPerPixel, bitpix), scaling);
 	}
 
 	return pixels;
@@ -1401,40 +1519,7 @@ function decodeImagePixel(
 	header: Record<string, any>
 ): number {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	const bscale = typeof header.BSCALE === 'number' ? header.BSCALE : 1;
-	const bzero = typeof header.BZERO === 'number' ? header.BZERO : 0;
-	const blank = typeof header.BLANK === 'number' ? header.BLANK : undefined;
-	const applyScaling = bscale !== 1 || bzero !== 0;
-
-	let value: number;
-	switch (bitpix) {
-		case 8:
-			value = view.getUint8(offset);
-			break;
-		case 16:
-			value = view.getInt16(offset, false);
-			break;
-		case 32:
-			value = view.getInt32(offset, false);
-			break;
-		case 64:
-			value = Number(view.getBigInt64(offset, false));
-			break;
-		case -32:
-			value = view.getFloat32(offset, false);
-			break;
-		case -64:
-			value = view.getFloat64(offset, false);
-			break;
-		default:
-			throw new Error(`Unsupported BITPIX ${bitpix} for image preview.`);
-	}
-
-	if (typeof blank === 'number' && value === blank) {
-		return Number.NaN;
-	}
-
-	return applyScaling ? value * bscale + bzero : value;
+	return applyPixelScaling(readRawPixel(view, offset, bitpix), readPixelScaling(header, bitpix));
 }
 
 function buildTableColumns(header: Record<string, any>, isAsciiTable: boolean): TableColumn[] {
