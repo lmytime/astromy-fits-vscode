@@ -37,6 +37,14 @@ export interface HduManifest {
 	isAsciiTable: boolean;
 	tableRowLength?: number;
 	tableRowCount?: number;
+	/** Present when the HDU is a tile-compressed image stored inside a BINTABLE (ZIMAGE = T). */
+	compressedImage?: CompressedImageInfo;
+}
+
+export interface CompressedImageInfo {
+	dimensions: number[];
+	bitpix?: number;
+	algorithm?: string;
 }
 
 export interface FitsManifest {
@@ -55,6 +63,7 @@ export interface ImagePreviewData {
 	defaultScaleMode: 'zscale';
 	defaultStretch: 'linear';
 	wcs: LinearCelestialWcs | null;
+	bunit?: string;
 	displayAxes?: { x: number; y: number };
 	sliceAxes?: ImageSliceAxis[];
 	collapse?: ImageCollapseSummary | null;
@@ -132,6 +141,12 @@ export interface TableColumn {
 	byteWidth: number;
 	repeat: number;
 	typeCode: string;
+	/** Explicit 0-based start of the field within a row (ASCII tables with TBCOL). */
+	byteOffset?: number;
+	/** TSCALn: multiplier applied to the stored value. */
+	scale?: number;
+	/** TZEROn: offset added after scaling. Also encodes the unsigned-integer convention. */
+	zero?: number;
 }
 
 export interface TablePreviewData {
@@ -216,6 +231,7 @@ export async function scanFitsManifest(filePath: string): Promise<FitsManifest> 
 				isAsciiTable,
 				tableRowLength,
 				tableRowCount,
+				compressedImage: readCompressedImageInfo(header),
 			});
 
 			offset += dataByteLengthPadded;
@@ -284,6 +300,7 @@ export async function loadImagePreview(filePath: string, hdu: HduManifest): Prom
 				defaultScaleMode: 'zscale',
 				defaultStretch: 'linear',
 				wcs: extractCelestialWcs(headerBlock.header),
+				bunit: cleanHeaderString(headerBlock.header.BUNIT),
 			};
 		} finally {
 			await fileHandle.close();
@@ -435,6 +452,7 @@ export async function loadImageSlicePreview(
 			defaultScaleMode: 'zscale',
 			defaultStretch: 'linear',
 			wcs: extractCelestialWcsForAxes(headerBlock.header, sliceRequest.xAxis, sliceRequest.yAxis),
+			bunit: cleanHeaderString(headerBlock.header.BUNIT),
 			displayAxes: {
 				x: sliceRequest.xAxis,
 				y: sliceRequest.yAxis,
@@ -1079,6 +1097,7 @@ async function readHeaderBlock(
 	let offset = startOffset;
 	const rawCards: string[] = [];
 	const header: Record<string, any> = {};
+	let continuedKeyword: string | undefined;
 
 	while (true) {
 		const buffer = Buffer.alloc(BLOCK_SIZE);
@@ -1114,17 +1133,42 @@ async function readHeaderBlock(
 				if (Array.isArray(header[keyword])) {
 					header[keyword].push(value);
 				}
+				continuedKeyword = undefined;
+				continue;
+			}
+
+			// OGIP long-string convention: a string value ending in '&' is continued on the
+			// following CONTINUE card. Stitch the pieces back together.
+			if (keyword === 'CONTINUE') {
+				const previous = typeof continuedKeyword === 'string' ? header[continuedKeyword] : undefined;
+				if (typeof previous === 'string') {
+					const continuation = parseFitsValue(readCardValue(card.substring(8)));
+					if (typeof continuation === 'string') {
+						const merged = previous.slice(0, -1) + continuation;
+						header[continuedKeyword as string] = merged;
+						if (merged.endsWith('&')) {
+							continue;
+						}
+					}
+				}
+				continuedKeyword = undefined;
 				continue;
 			}
 
 			const eqIndex = card.indexOf('=');
-			if (eqIndex === -1) {
+			// The value indicator must occupy columns 9-10; a later '=' belongs to a comment.
+			if (eqIndex === -1 || eqIndex > 9) {
+				continuedKeyword = undefined;
 				continue;
 			}
-			const valuePortion = card.substring(eqIndex + 1);
-			const slashIndex = valuePortion.indexOf('/');
-			const rawValue = (slashIndex >= 0 ? valuePortion.substring(0, slashIndex) : valuePortion).trim();
-			header[keyword] = parseFitsValue(rawValue);
+			// The value/comment separator is the first '/' that is *outside* a quoted string.
+			// Splitting on a bare indexOf('/') corrupts values such as BUNIT = 'Jy/beam' and
+			// CUNIT3 = 'm/s', which are ubiquitous in radio and spectral data.
+			const parsedValue = parseFitsValue(readCardValue(card.substring(eqIndex + 1)));
+			header[keyword] = parsedValue;
+			continuedKeyword = typeof parsedValue === 'string' && parsedValue.endsWith('&')
+				? keyword
+				: undefined;
 		}
 
 		if (bytesRead < BLOCK_SIZE) {
@@ -1154,9 +1198,43 @@ async function readBytes(fileHandle: FileHandle, start: number, length: number):
 	return bytesRemaining === 0 ? buffer : buffer.slice(0, position);
 }
 
+/**
+ * Extract the value field of a card, stopping at the comment separator. Quoted strings are
+ * returned with their delimiters intact so `parseFitsValue` can tell them from bare tokens;
+ * a `/` inside quotes is part of the value, not the start of a comment.
+ */
+function readCardValue(valuePortion: string): string {
+	let start = 0;
+	while (start < valuePortion.length && valuePortion[start] === ' ') {
+		start += 1;
+	}
+
+	if (valuePortion[start] !== '\'') {
+		const slashIndex = valuePortion.indexOf('/', start);
+		return (slashIndex >= 0 ? valuePortion.slice(start, slashIndex) : valuePortion.slice(start)).trim();
+	}
+
+	let cursor = start + 1;
+	while (cursor < valuePortion.length) {
+		if (valuePortion[cursor] !== '\'') {
+			cursor += 1;
+			continue;
+		}
+		if (valuePortion[cursor + 1] === '\'') {
+			// An escaped apostrophe inside the string.
+			cursor += 2;
+			continue;
+		}
+		return valuePortion.slice(start, cursor + 1);
+	}
+	// Unterminated string: treat the remainder as the value rather than dropping the card.
+	return `${valuePortion.slice(start)}'`;
+}
+
 function parseFitsValue(rawValue: string): any {
-	if (rawValue.startsWith('\'') && rawValue.endsWith('\'')) {
-		return rawValue.slice(1, -1).replace(/''/g, '\'');
+	if (rawValue.startsWith('\'') && rawValue.endsWith('\'') && rawValue.length >= 2) {
+		// Trailing blanks in a FITS string value are not significant.
+		return rawValue.slice(1, -1).replace(/''/g, '\'').replace(/ +$/, '');
 	}
 
 	if (rawValue === 'T' || rawValue === 'F') {
@@ -1215,6 +1293,27 @@ function readExtName(header: Record<string, any>): string | undefined {
 		: undefined;
 }
 
+/**
+ * Tile-compressed images (RICE_1, GZIP_1, PLIO_1, ...) are stored as a BINTABLE whose rows hold
+ * compressed tiles, with the real image geometry in the Z* keywords. The tiles are not decoded
+ * yet, but reporting the true shape stops the HDU from looking like an unrelated 1-row table.
+ */
+function readCompressedImageInfo(header: Record<string, any>): CompressedImageInfo | undefined {
+	if (header.ZIMAGE !== true) {
+		return undefined;
+	}
+	const axisCount = typeof header.ZNAXIS === 'number' ? header.ZNAXIS : 0;
+	const dimensions: number[] = [];
+	for (let axis = 1; axis <= axisCount; axis += 1) {
+		dimensions.push(typeof header[`ZNAXIS${axis}`] === 'number' ? header[`ZNAXIS${axis}`] : 0);
+	}
+	return {
+		dimensions,
+		bitpix: typeof header.ZBITPIX === 'number' ? header.ZBITPIX : undefined,
+		algorithm: cleanHeaderString(header.ZCMPTYPE),
+	};
+}
+
 function readDimensions(header: Record<string, any>): number[] {
 	const nAxis = typeof header.NAXIS === 'number' ? header.NAXIS : 0;
 	const dims: number[] = [];
@@ -1261,8 +1360,13 @@ function calculateDataBytes(header: Record<string, any>, type: HduType, dimensio
 		return 0;
 	}
 
+	// The standard is explicit: if any NAXISn is zero the HDU has no data. Clamping to 1 invents
+	// a phantom data unit and desynchronises every following HDU offset.
+	if (dimensions.some(dimension => dimension <= 0)) {
+		return 0;
+	}
 	const bytesPerPixel = Math.abs(bitpix) / 8;
-	const totalPixels = dimensions.reduce((acc, dim) => acc * Math.max(1, dim), 1);
+	const totalPixels = dimensions.reduce((acc, dim) => acc * dim, 1);
 	return totalPixels * bytesPerPixel;
 }
 
@@ -1343,6 +1447,11 @@ function buildTableColumns(header: Record<string, any>, isAsciiTable: boolean): 
 		const dimRaw = header[`TDIM${index}`];
 		const format = typeof formatRaw === 'string' ? formatRaw.replace(/'/g, '').trim() : '';
 		const layout = resolveColumnLayout(format, isAsciiTable);
+		// ASCII tables position fields by TBCOL (1-based) rather than by packing TFORM widths
+		// end to end; the two disagree whenever the table has padding between fields.
+		const tbcol = asNumber(header[`TBCOL${index}`]);
+		const scale = asNumber(header[`TSCAL${index}`]);
+		const zero = asNumber(header[`TZERO${index}`]);
 		columns.push({
 			index,
 			name: typeof nameRaw === 'string' ? nameRaw.replace(/'/g, '').trim() : `COL${index}`,
@@ -1353,6 +1462,9 @@ function buildTableColumns(header: Record<string, any>, isAsciiTable: boolean): 
 			byteWidth: layout.byteWidth,
 			repeat: layout.repeat,
 			typeCode: layout.typeCode,
+			byteOffset: isAsciiTable && typeof tbcol === 'number' && tbcol >= 1 ? tbcol - 1 : undefined,
+			scale,
+			zero,
 		});
 	}
 	return columns;
@@ -1372,9 +1484,29 @@ function resolveColumnLayout(format: string, isAsciiTable: boolean): { byteWidth
 		};
 	}
 
+	// Variable-length array columns store an 8-byte (P) or 16-byte (Q) heap descriptor in the
+	// row, regardless of the element type and repeat count that follow.
+	const descriptorMatch = cleaned.match(/^(\d+)?([PQ])/);
+	if (descriptorMatch) {
+		const typeCode = descriptorMatch[2];
+		return {
+			byteWidth: typeCode === 'Q' ? 16 : 8,
+			repeat: 1,
+			typeCode,
+		};
+	}
+
 	const match = cleaned.match(/^(\d+)?([A-Z])/);
 	const repeat = match?.[1] ? Number.parseInt(match[1], 10) : 1;
 	const typeCode = match?.[2] ?? 'A';
+	if (typeCode === 'X') {
+		// A bit-array column packs `repeat` bits into ceil(repeat/8) bytes.
+		return {
+			byteWidth: Math.max(1, Math.ceil(repeat / 8)),
+			repeat,
+			typeCode,
+		};
+	}
 	return {
 		byteWidth: Math.max(1, repeat * elementByteSize(typeCode)),
 		repeat,
@@ -1412,7 +1544,14 @@ function elementByteSize(typeCode: string): number {
 			return 4;
 		case 'K':
 		case 'D':
+		case 'C': // complex float32 pair
 			return 8;
+		case 'M': // complex float64 pair
+			return 16;
+		case 'P': // variable-length array descriptor (32-bit)
+			return 8;
+		case 'Q': // variable-length array descriptor (64-bit)
+			return 16;
 		default:
 			return 1;
 	}
@@ -1423,48 +1562,108 @@ function parseTableRow(rowBuffer: Uint8Array, columns: TableColumn[], isAsciiTab
 	const values: string[] = [];
 	let offset = 0;
 	for (const column of columns) {
-		const slice = buffer.subarray(offset, offset + column.byteWidth);
-		offset += column.byteWidth;
+		const start = typeof column.byteOffset === 'number' ? column.byteOffset : offset;
+		const slice = buffer.subarray(start, start + column.byteWidth);
+		offset = start + column.byteWidth;
 		if (isAsciiTable || column.typeCode === 'A') {
-			values.push(slice.toString('ascii').trim());
+			// Character columns are blank- *or* NUL-padded depending on the writer.
+			values.push(slice.toString('ascii').replace(/\0+$/, '').trim());
 			continue;
 		}
-		values.push(parseBinaryValue(slice, column.typeCode, column.repeat));
+		values.push(parseBinaryValue(slice, column.typeCode, column.repeat, column.scale, column.zero));
 	}
 	return values;
 }
 
-function parseBinaryValue(slice: Buffer, typeCode: string, repeat: number): string {
+function parseBinaryValue(
+	slice: Buffer,
+	typeCode: string,
+	repeat: number,
+	scale?: number,
+	zero?: number
+): string {
+	// TSCALn/TZEROn map stored values to physical ones (physical = TSCAL * stored + TZERO).
+	// TZERO is also how FITS expresses unsigned integers: TFORM 'I' with TZERO 32768 is uint16,
+	// so without this an unsigned column reads back as negative numbers.
+	const hasScaling = (typeof scale === 'number' && scale !== 1) || (typeof zero === 'number' && zero !== 0);
+	const applyScale = (value: number): number => (
+		hasScaling ? value * (typeof scale === 'number' ? scale : 1) + (typeof zero === 'number' ? zero : 0) : value
+	);
+
+	// Variable-length arrays keep their payload on the heap after the main table. Show the
+	// descriptor contents so the column is at least informative instead of misaligned junk.
+	if (typeCode === 'P' || typeCode === 'Q') {
+		if (slice.byteLength < (typeCode === 'Q' ? 16 : 8)) {
+			return '[]';
+		}
+		const count = typeCode === 'Q' ? Number(slice.readBigInt64BE(0)) : slice.readInt32BE(0);
+		return count > 0 ? `[${count} values]` : '[]';
+	}
+
+	if (typeCode === 'X') {
+		let bits = '';
+		for (let bit = 0; bit < repeat; bit += 1) {
+			const byte = slice[bit >> 3] ?? 0;
+			bits += (byte >> (7 - (bit % 8))) & 1;
+		}
+		return bits;
+	}
+
 	const results: string[] = [];
 	for (let index = 0; index < repeat; index += 1) {
 		const offset = index * elementByteSize(typeCode);
+		if (offset + elementByteSize(typeCode) > slice.byteLength) {
+			break;
+		}
 		switch (typeCode) {
+			case 'C':
+				results.push(`${formatFloat(slice.readFloatBE(offset))}${formatSignedFloat(slice.readFloatBE(offset + 4))}j`);
+				break;
+			case 'M':
+				results.push(`${formatFloat(slice.readDoubleBE(offset))}${formatSignedFloat(slice.readDoubleBE(offset + 8))}j`);
+				break;
 			case 'L':
 				results.push(slice[offset] === 84 ? 'T' : 'F');
 				break;
 			case 'B':
-				results.push(slice.readUInt8(offset).toString());
+				results.push(formatTableNumber(applyScale(slice.readUInt8(offset)), hasScaling));
 				break;
 			case 'I':
-				results.push(slice.readInt16BE(offset).toString());
+				results.push(formatTableNumber(applyScale(slice.readInt16BE(offset)), hasScaling));
 				break;
 			case 'J':
-				results.push(slice.readInt32BE(offset).toString());
+				results.push(formatTableNumber(applyScale(slice.readInt32BE(offset)), hasScaling));
 				break;
 			case 'K':
-				results.push(Number(slice.readBigInt64BE(offset)).toString());
+				results.push(formatTableNumber(applyScale(Number(slice.readBigInt64BE(offset))), hasScaling));
 				break;
 			case 'E':
-				results.push(formatFloat(slice.readFloatBE(offset)));
+				results.push(formatFloat(applyScale(slice.readFloatBE(offset))));
 				break;
 			case 'D':
-				results.push(formatFloat(slice.readDoubleBE(offset)));
+				results.push(formatFloat(applyScale(slice.readDoubleBE(offset))));
 				break;
 			default:
 				results.push('[unsupported]');
 		}
 	}
+	if (!results.length) {
+		return '';
+	}
 	return repeat === 1 ? results[0] : `[${results.join(', ')}]`;
+}
+
+/** Integer columns stay integral unless TSCAL/TZERO turn them into real values. */
+function formatTableNumber(value: number, scaled: boolean): string {
+	if (!scaled || Number.isInteger(value)) {
+		return String(value);
+	}
+	return formatFloat(value);
+}
+
+function formatSignedFloat(value: number): string {
+	const formatted = formatFloat(value);
+	return formatted.startsWith('-') ? formatted : `+${formatted}`;
 }
 
 function formatFloat(value: number): string {
@@ -1477,6 +1676,10 @@ function formatFloat(value: number): string {
 }
 
 function computeScaleModes(pixels: Float32Array): Record<string, [number, number]> {
+	// Percentile and zscale limits are estimated from a bounded sample, but Min/Max has to be
+	// exact: a strided sample routinely misses the brightest source in the frame by orders of
+	// magnitude, which made the Min/Max preset silently wrong.
+	const extremes = computeFiniteExtremes(pixels);
 	const sample = collectFiniteSample(pixels);
 	if (!sample.length) {
 		return {
@@ -1493,8 +1696,8 @@ function computeScaleModes(pixels: Float32Array): Record<string, [number, number
 	}
 
 	sample.sort((left, right) => left - right);
-	const minimum = sample[0];
-	const maximum = sample[sample.length - 1];
+	const minimum = extremes ? extremes[0] : sample[0];
+	const maximum = extremes ? extremes[1] : sample[sample.length - 1];
 
 	return {
 		zscale: normalizeLimits(computeFastZScale(sample)),
@@ -1507,6 +1710,24 @@ function computeScaleModes(pixels: Float32Array): Record<string, [number, number
 		pct9999: normalizeLimits([percentileSorted(sample, 0.0001), percentileSorted(sample, 0.9999)]),
 		minmax: normalizeLimits([minimum, maximum]),
 	};
+}
+
+function computeFiniteExtremes(pixels: Float32Array): [number, number] | null {
+	let minimum = Number.POSITIVE_INFINITY;
+	let maximum = Number.NEGATIVE_INFINITY;
+	for (let index = 0; index < pixels.length; index += 1) {
+		const value = pixels[index];
+		if (!Number.isFinite(value)) {
+			continue;
+		}
+		if (value < minimum) {
+			minimum = value;
+		}
+		if (value > maximum) {
+			maximum = value;
+		}
+	}
+	return minimum <= maximum ? [minimum, maximum] : null;
 }
 
 function collectFiniteSample(pixels: Float32Array, maxSamples = 16384): number[] {

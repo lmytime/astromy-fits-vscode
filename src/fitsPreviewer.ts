@@ -293,7 +293,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 				}
 				case 'getImagePreview': {
 						const hduIndex = readHduIndex(message.args);
-						const hdu = document.documentData.hdus[hduIndex];
+						const hdu = readHdu(document, hduIndex);
 						let preview;
 						try {
 							const imageRequest = readImagePreviewRequest(message.args);
@@ -311,6 +311,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 							defaultScaleMode: preview.defaultScaleMode,
 							defaultStretch: preview.defaultStretch,
 							wcs: preview.wcs,
+							bunit: preview.bunit,
 							displayAxes: preview.displayAxes,
 							sliceAxes: preview.sliceAxes,
 							collapse: preview.collapse,
@@ -319,7 +320,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 				}
 				case 'getSpectrumPreview': {
 					const hduIndex = readHduIndex(message.args);
-					const hdu = document.documentData.hdus[hduIndex];
+					const hdu = readHdu(document, hduIndex);
 					const spectrum = await loadSpectrumPreview(
 						document.documentData.filePath,
 						hdu,
@@ -421,7 +422,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 							</div>
 						</div>
 
-							<footer>MyFilter @ AstroMy Project | Designed by&nbsp;<a href="https://lmytime.com">Mingyu Li</a></footer>
+							<footer>MyFits @ AstroMy Project | Designed by&nbsp;<a href="https://lmytime.com">Mingyu Li</a></footer>
 						</div>
 				<script nonce="${nonce}" src="${imagePreviewScriptUri}"></script>
 				<script nonce="${nonce}" src="${fitsScriptUri}"></script>
@@ -444,6 +445,14 @@ class WebviewCollection {
 			this.webviews.delete(entry);
 		});
 	}
+}
+
+function readHdu(document: FitsDocument, hduIndex: number): HduManifest {
+	const hdu = document.documentData.hdus[hduIndex];
+	if (!hdu) {
+		throw new Error(`Unable to locate HDU ${hduIndex}.`);
+	}
+	return hdu;
 }
 
 function readHduIndex(args: Record<string, any> | undefined): number {

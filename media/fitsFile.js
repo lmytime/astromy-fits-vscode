@@ -369,8 +369,10 @@
                 row.dataset.index = String(hdu.index);
 
                 const extensionLabel = hdu.index === 0 ? 'PRIMARY' : (hdu.extName || 'EXTENSION');
-                const typeLabel = hdu.kind === 'image' ? 'image' : (hdu.kind === 'table' ? 'table' : hdu.type.toLowerCase());
-                const dimensionsLabel = hdu.dimensions.length ? hdu.dimensions.join('x') : '-';
+                const typeLabel = hdu.compressedImage
+                    ? 'image (compressed)'
+                    : (hdu.kind === 'image' ? 'image' : (hdu.kind === 'table' ? 'table' : hdu.type.toLowerCase()));
+                const dimensionsLabel = formatHduDimensions(hdu);
 
                 [hdu.index, extensionLabel, typeLabel, dimensionsLabel].forEach((value) => {
                     const cell = document.createElement('td');
@@ -416,7 +418,17 @@
             this._hideAllDataPanes();
 
             try {
-                if (hdu.kind === 'image') {
+                if (hdu.compressedImage) {
+                    const shape = hdu.compressedImage.dimensions.length
+                        ? hdu.compressedImage.dimensions.join('x')
+                        : 'unknown size';
+                    const algorithm = hdu.compressedImage.algorithm || 'an unknown algorithm';
+                    this._showPlaceholder(
+                        `This is a tile-compressed image (${shape}, compressed with ${algorithm}). `
+                        + 'Decompression is not supported yet, so no preview is available. '
+                        + 'The header above describes the full image.'
+                    );
+                } else if (hdu.kind === 'image') {
                     this._showImagePane('Loading image preview...');
                     await this._renderImage(hdu, expectedIndex);
                 } else if (hdu.kind === 'table') {
@@ -435,7 +447,9 @@
 
         _renderMeta(hdu) {
             const extensionLabel = hdu.index === 0 ? 'PRIMARY' : (hdu.extName || 'EXTENSION');
-            const dimensionsLabel = hdu.dimensions.length ? hdu.dimensions.join('x') : 'no data axes';
+            const dimensionsLabel = hdu.dimensions.length || hdu.compressedImage
+                ? formatHduDimensions(hdu)
+                : 'no data axes';
             const bitpixLabel = typeof hdu.bitpix === 'number' ? `BITPIX ${hdu.bitpix}` : null;
             const sizeLabel = hdu.hasData ? humanFileSize(hdu.dataByteLength) : 'no payload';
             const items = [
@@ -1847,6 +1861,15 @@
 
     function getDataHdus(manifest) {
         return manifest.hdus.filter((hdu) => hdu.hasData);
+    }
+
+    // Tile-compressed images live in a BINTABLE whose own NAXIS describes the tile table, not the
+    // picture. Report the real image shape from the Z* keywords instead.
+    function formatHduDimensions(hdu) {
+        if (hdu.compressedImage && hdu.compressedImage.dimensions.length) {
+            return hdu.compressedImage.dimensions.join('x');
+        }
+        return hdu.dimensions.length ? hdu.dimensions.join('x') : '-';
     }
 
     function getAxes(hdu) {
