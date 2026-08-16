@@ -22,6 +22,7 @@
             this.cursorSample = null;
             this.lastWorld = null;
             this.apertureOverlay = null;
+            this.sexagesimal = false;
 
             this._build();
             this._bindEvents();
@@ -72,6 +73,7 @@
                 pixels,
                 scaleModes: payload.scaleModes,
                 wcs: payload.wcs || null,
+                bunit: payload.bunit || '',
             };
 
             if (!preserveView) {
@@ -279,6 +281,11 @@
                 this._render();
             });
 
+            this.secondaryStatusEl.addEventListener('click', () => {
+                this.sexagesimal = !this.sexagesimal;
+                this._renderStatus();
+            });
+
             this.invertButton.addEventListener('click', () => {
                 if (!this.imageState) {
                     return;
@@ -419,27 +426,31 @@
             const pixels = this.imageState.pixels;
             const imageData = new ImageData(width, height);
             const target = imageData.data;
+            // Resolve the colormap once into a 256-entry lookup table. Calling sampleColorMap per
+            // pixel allocated two short-lived arrays for each of up to 32 million pixels, which
+            // froze the UI for seconds on every stretch/colormap/scale change.
+            const lut = buildDisplayLut(this.colorMap, this.invertColorMap, this.stretchMode);
 
             for (let displayY = 0; displayY < height; displayY += 1) {
                 const sourceY = height - 1 - displayY;
+                const sourceRow = sourceY * width;
+                const targetRow = displayY * width;
                 for (let x = 0; x < width; x += 1) {
-                    const sourceIndex = sourceY * width + x;
-                    const targetIndex = (displayY * width + x) * 4;
-                    const value = pixels[sourceIndex];
-                    let normalized = 0;
+                    const targetIndex = (targetRow + x) * 4;
+                    const value = pixels[sourceRow + x];
+                    let level = 0;
                     if (Number.isFinite(value)) {
-                        normalized = (value - low) / span;
-                        if (normalized < 0) {
-                            normalized = 0;
-                        } else if (normalized > 1) {
-                            normalized = 1;
-                        }
-                        normalized = applyStretch(normalized, this.stretchMode);
+                        const normalized = (value - low) / span;
+                        level = normalized <= 0
+                            ? 0
+                            : normalized >= 1
+                                ? LUT_LAST
+                                : (normalized * LUT_LAST) | 0;
                     }
-                    const [red, green, blue] = sampleColorMap(normalized, this.colorMap, this.invertColorMap);
-                    target[targetIndex] = red;
-                    target[targetIndex + 1] = green;
-                    target[targetIndex + 2] = blue;
+                    const lutIndex = level * 3;
+                    target[targetIndex] = lut[lutIndex];
+                    target[targetIndex + 1] = lut[lutIndex + 1];
+                    target[targetIndex + 2] = lut[lutIndex + 2];
                     target[targetIndex + 3] = 255;
                 }
             }
@@ -452,8 +463,15 @@
         _resizeCanvas() {
             const width = Math.max(1, this.viewport.clientWidth);
             const height = Math.max(1, this.viewport.clientHeight);
-            this.canvas.width = Math.floor(width * this.devicePixelRatio);
-            this.canvas.height = Math.floor(height * this.devicePixelRatio);
+            const backingWidth = Math.floor(width * this.devicePixelRatio);
+            const backingHeight = Math.floor(height * this.devicePixelRatio);
+            // Assigning canvas.width/height reallocates the backing store and resets context
+            // state, so skip it when nothing changed — _render() runs on every pan and zoom frame.
+            if (this.canvas.width === backingWidth && this.canvas.height === backingHeight) {
+                return;
+            }
+            this.canvas.width = backingWidth;
+            this.canvas.height = backingHeight;
             this.canvas.style.width = `${width}px`;
             this.canvas.style.height = `${height}px`;
         }
@@ -551,18 +569,24 @@
                 return;
             }
 
+            const unitSuffix = this.imageState.bunit ? ` ${this.imageState.bunit}` : '';
             const primaryParts = [
                 `Zoom ${zoomPercent}`,
                 `x, y = ${formatCursorCoordinate(this.cursorSample.xCoord)}, ${formatCursorCoordinate(this.cursorSample.yCoord)}`,
-                `value ${formatSampleValue(this.cursorSample.value)}`,
+                `value ${formatSampleValue(this.cursorSample.value)}${unitSuffix}`,
             ];
             this.primaryStatusEl.textContent = primaryParts.join(' · ');
 
             if (this.lastWorld) {
-                this.secondaryStatusEl.textContent = `RA, Dec (deg) = ${formatDegrees(this.lastWorld.raDeg)}, ${formatDegrees(this.lastWorld.decDeg)}`;
+                const frame = this.lastWorld.frame ? ` ${this.lastWorld.frame}` : '';
+                this.secondaryStatusEl.textContent = this.sexagesimal
+                    ? `RA, Dec${frame} = ${formatRaSexagesimal(this.lastWorld.raDeg)}, ${formatDecSexagesimal(this.lastWorld.decDeg)}`
+                    : `RA, Dec${frame} (deg) = ${formatDegrees(this.lastWorld.raDeg)}, ${formatDegrees(this.lastWorld.decDeg)}`;
+                this.secondaryStatusEl.title = 'Click to switch between degrees and sexagesimal';
                 return;
             }
             this.secondaryStatusEl.textContent = '';
+            this.secondaryStatusEl.title = '';
         }
     }
 
@@ -596,6 +620,40 @@
 
         label.append(text, control);
         return label;
+    }
+
+    // The log stretch is very steep near zero, so a coarse table bands the faint end badly:
+    // at 4096 levels the first step already moves 3% of the colour range. 65536 keeps the
+    // worst-case error at roughly one 8-bit count for every stretch we offer.
+    const LUT_LEVELS = 65536;
+    const LUT_LAST = LUT_LEVELS - 1;
+    const DISPLAY_LUT_CACHE = new Map();
+
+    /**
+     * Fold the stretch curve and the colormap into one table indexed by the normalized pixel
+     * value. The per-pixel loop then costs a multiply, a clamp and three byte writes instead of
+     * a transcendental call plus two array allocations.
+     */
+    function buildDisplayLut(colorMap, inverted, stretchMode) {
+        const cacheKey = `${colorMap}|${inverted ? 1 : 0}|${stretchMode}`;
+        const cached = DISPLAY_LUT_CACHE.get(cacheKey);
+        if (cached) {
+            return cached;
+        }
+        const lut = new Uint8ClampedArray(LUT_LEVELS * 3);
+        for (let index = 0; index < LUT_LEVELS; index += 1) {
+            const stretched = applyStretch(index / LUT_LAST, stretchMode);
+            const [red, green, blue] = sampleColorMap(stretched, colorMap, inverted);
+            lut[index * 3] = red;
+            lut[index * 3 + 1] = green;
+            lut[index * 3 + 2] = blue;
+        }
+        DISPLAY_LUT_CACHE.set(cacheKey, lut);
+        // Each table is 192 KB; keep only a few recently used combinations.
+        while (DISPLAY_LUT_CACHE.size > 4) {
+            DISPLAY_LUT_CACHE.delete(DISPLAY_LUT_CACHE.keys().next().value);
+        }
+        return lut;
     }
 
     function sampleColorMap(value, colorMap, inverted) {

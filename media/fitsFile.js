@@ -235,7 +235,9 @@
             });
 
             document.addEventListener('keydown', (event) => {
-                if (isEditableTarget(event.target)) {
+                // Never swallow shortcuts: plain "c" toggles collapse selection, but Ctrl/Cmd+C
+                // must still copy the header text or table cells the user has selected.
+                if (isEditableTarget(event.target) || event.ctrlKey || event.metaKey || event.altKey) {
                     return;
                 }
                 const key = (event.key || '').toLowerCase();
@@ -255,12 +257,18 @@
                     this.spectrumPanel.classList.add('selecting-collapse');
                 }
             });
+            const releaseCollapseKey = () => {
+                this.spectrumCollapseKeyDown = false;
+                this.spectrumPanel.classList.remove('selecting-collapse');
+            };
             document.addEventListener('keyup', (event) => {
                 if ((event.key || '').toLowerCase() === 'c') {
-                    this.spectrumCollapseKeyDown = false;
-                    this.spectrumPanel.classList.remove('selecting-collapse');
+                    releaseCollapseKey();
                 }
             });
+            // A keyup never arrives if focus leaves the webview while "c" is held, which would
+            // otherwise leave the panel stuck in collapse-selection mode.
+            window.addEventListener?.('blur', releaseCollapseKey);
 
             this.spectrumCanvas.addEventListener('pointerdown', (event) => {
                 const state = this._getSelectedCubeState();
@@ -339,7 +347,15 @@
                 return -1;
             }
             const dataHdus = getDataHdus(this.manifest);
-            return dataHdus.length === 1 ? dataHdus[0].index : 0;
+            if (dataHdus.length === 1) {
+                return dataHdus[0].index;
+            }
+            // Multi-extension files (JWST/HST products, most notably) carry an empty primary HDU.
+            // Landing there shows "No preview is available"; open the first previewable HDU instead.
+            const previewable = this.manifest.hdus.find(
+                (hdu) => hdu.hasData && (hdu.kind === 'image' || hdu.kind === 'table')
+            );
+            return previewable ? previewable.index : 0;
         }
 
         _shouldAutoCollapseTopPanel() {
@@ -474,6 +490,24 @@
             input.placeholder = 'Search header keywords...';
             searchBar.appendChild(input);
 
+            const matchCount = document.createElement('span');
+            matchCount.className = 'header-match-count';
+            searchBar.appendChild(matchCount);
+
+            let visibleCards = cards;
+            const copyButton = createActionButton('Copy', async () => {
+                try {
+                    await navigator.clipboard.writeText(visibleCards.join('\n'));
+                    copyButton.textContent = 'Copied';
+                    window.setTimeout(() => { copyButton.textContent = 'Copy'; }, 1200);
+                } catch (error) {
+                    copyButton.textContent = 'Copy failed';
+                    window.setTimeout(() => { copyButton.textContent = 'Copy'; }, 1600);
+                }
+            });
+            copyButton.title = 'Copy the header cards shown below';
+            searchBar.appendChild(copyButton);
+
             const scrollArea = document.createElement('div');
             scrollArea.className = 'header-scroll';
             const pre = document.createElement('pre');
@@ -483,6 +517,8 @@
             const renderLines = () => {
                 const term = input.value.trim().toLowerCase();
                 const filtered = term ? cards.filter((line) => line.toLowerCase().includes(term)) : cards;
+                visibleCards = filtered;
+                matchCount.textContent = term ? `${filtered.length}/${cards.length}` : `${cards.length} cards`;
                 pre.innerHTML = '';
                 if (!filtered.length) {
                     pre.textContent = 'No matches.';
@@ -496,7 +532,12 @@
                 });
             };
 
-            input.addEventListener('input', renderLines);
+            // Re-rendering thousands of cards on every keystroke stalls typing on large headers.
+            let renderHandle = 0;
+            input.addEventListener('input', () => {
+                window.clearTimeout(renderHandle);
+                renderHandle = window.setTimeout(renderLines, 120);
+            });
             renderLines();
 
             this.rightContainer.appendChild(searchBar);
@@ -1145,11 +1186,13 @@
             this._renderSpectrumHoverReadout(state);
 
             const sliceScrollControls = this._createSpectrumSliceScrollControls(hdu, state);
+            const extraAxisControls = this._createExtraAxisControls(hdu, state);
 
             this.spectrumToolbar.append(
                 axisLabel,
                 frameControls,
                 createLabeledControl('Aperture Radius', radiusInput),
+                extraAxisControls,
                 axisRangeControls,
                 lockButton,
                 collapseLabel,
@@ -1183,6 +1226,50 @@
             toggle.title = 'Toggle wavelength/frequency frame';
             toggle.disabled = frames.length <= 1;
             controls.append(toggle);
+            return controls;
+        }
+
+        /**
+         * A 4-D cube has one axis that is neither displayed nor spectral — Stokes, most often.
+         * The spectrum panel only owns the spectral axis, so without this control that axis stays
+         * pinned to plane 0 and the remaining planes are unreachable.
+         */
+        _createExtraAxisControls(hdu, state) {
+            const controls = document.createElement('div');
+            controls.className = 'cube-extra-axis-controls';
+            const extraAxes = getActiveAxes(hdu).filter((axis) => (
+                axis.index !== state.xAxis
+                && axis.index !== state.yAxis
+                && axis.index !== state.spectralAxis
+                && axis.index !== state.collapse?.axis
+            ));
+            if (!extraAxes.length) {
+                controls.classList.add('hidden');
+                return controls;
+            }
+
+            extraAxes.forEach((axis) => {
+                const value = clampInteger(state.slices[axis.index] ?? 0, 0, axis.size - 1);
+                state.slices[axis.index] = value;
+
+                const input = document.createElement('input');
+                input.className = 'cube-number-input cube-extra-axis-input';
+                input.type = 'number';
+                input.min = '0';
+                input.max = String(axis.size - 1);
+                input.step = '1';
+                input.value = String(value);
+                input.title = `Plane index along ${axis.ctype || axis.label} (0-${axis.size - 1})`;
+                input.addEventListener('change', () => {
+                    state.slices[axis.index] = clampInteger(Number(input.value), 0, axis.size - 1);
+                    this._renderSpectrumPanel(hdu, state);
+                    this._scheduleCubeImageRefresh(hdu, true);
+                    this._scheduleSpectrumPreview(hdu, state, true);
+                });
+
+                const name = axis.ctype || axis.label || `NAXIS${axis.fitsIndex || axis.index + 1}`;
+                controls.appendChild(createLabeledControl(`${name} (0-${axis.size - 1})`, input));
+            });
             return controls;
         }
 
@@ -2264,7 +2351,16 @@
         if ((absolute !== 0 && absolute < 0.001) || absolute >= 10000) {
             return value.toExponential(2).replace(/\.?0+e/, 'e');
         }
-        return value.toPrecision(4).replace(/\.?0+$/, '');
+        return trimTrailingZeros(value.toPrecision(4));
+    }
+
+    // Only strip zeros that sit after a decimal point. A blanket /\.?0+$/ turned integers such as
+    // 1000 into "1" and 1500 into "15" on the spectrum's flux axis.
+    function trimTrailingZeros(text) {
+        if (!text.includes('.')) {
+            return text;
+        }
+        return text.replace(/\.?0+$/, '');
     }
 
     function humanFileSize(bytes) {

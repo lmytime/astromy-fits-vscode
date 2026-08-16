@@ -224,6 +224,22 @@ footer a {
     z-index: 2;
 }
 
+.cube-extra-axis-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.cube-extra-axis-input {
+    width: 64px;
+}
+
+.header-match-count {
+    color: var(--vscode-descriptionForeground);
+    font-size: 11px;
+    white-space: nowrap;
+}
+
 .search-input {
     flex: 1;
     min-width: 180px;
@@ -289,7 +305,10 @@ footer a {
 .image-pane {
     flex: 1;
     min-width: 0;
-    min-height: 320px;
+    /* min-height must stay 0 so the pane can shrink inside the overflow:hidden bottom
+       container. A fixed 320px floor made the status bar (pixel value, RA/Dec) and the whole
+       cube spectrum panel overflow and get clipped in short editor panes. */
+    min-height: 0;
     display: flex;
     flex-direction: column;
     border: 0;
@@ -446,8 +465,10 @@ footer a {
 .cube-spectrum-panel {
     display: flex;
     flex-direction: column;
-    flex: 0 0 auto;
-    min-height: 110px;
+    /* Shrinkable: the inline height set by the drag handle is a preference, not a floor. A hard
+       110px floor pushed the image status bar out of the pane in short editors. */
+    flex: 0 1 auto;
+    min-height: 0;
     max-height: 55%;
     border-top: 1px solid var(--vscode-editorWidget-border);
     background-color: var(--vscode-editor-background);
@@ -590,6 +611,8 @@ footer a {
 
 .image-status {
     display: flex;
+    /* The readout is the last thing that should lose space when the pane gets short. */
+    flex: 0 0 auto;
     flex-wrap: wrap;
     gap: 6px 16px;
     align-items: center;
@@ -612,6 +635,15 @@ footer a {
     margin-left: auto;
     text-align: right;
     flex: 0 0 auto;
+}
+
+.image-status-secondary:not(:empty) {
+    cursor: pointer;
+    user-select: none;
+}
+
+.image-status-secondary:not(:empty):hover {
+    color: var(--vscode-foreground);
 }
 
 .table-pane {
