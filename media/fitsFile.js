@@ -434,14 +434,14 @@
             this._hideAllDataPanes();
 
             try {
-                if (hdu.compressedImage) {
+                if (hdu.compressedImage && !hdu.compressedImage.supported) {
                     const shape = hdu.compressedImage.dimensions.length
                         ? hdu.compressedImage.dimensions.join('x')
                         : 'unknown size';
                     const algorithm = hdu.compressedImage.algorithm || 'an unknown algorithm';
                     this._showPlaceholder(
-                        `This is a tile-compressed image (${shape}, compressed with ${algorithm}). `
-                        + 'Decompression is not supported yet, so no preview is available. '
+                        `This is a tile-compressed image (${shape}) using ${algorithm}, which cannot be `
+                        + 'decoded yet. RICE_1, GZIP_1, GZIP_2 and PLIO_1 can be previewed. '
                         + 'The header above describes the full image.'
                     );
                 } else if (hdu.kind === 'image') {

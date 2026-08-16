@@ -18,6 +18,7 @@ async function run() {
   await testSpectrumHoverShowsAxisValue();
   await testEmptyPrimaryIsSkippedForTheInitialSelection();
   await testCompressedImageHduExplainsItself();
+  await testDecodableCompressedImageRendersAsAnImage();
   await testHeaderPanelOffersCopyAndMatchCount();
   await testFourDCubeExposesItsExtraAxis();
 }
@@ -64,13 +65,16 @@ async function testEmptyPrimaryIsSkippedForTheInitialSelection() {
 async function testCompressedImageHduExplainsItself() {
   const harness = createHarness();
   const compressed = tableHdu(1);
-  compressed.compressedImage = { dimensions: [4200, 4100], bitpix: -32, algorithm: 'RICE_1' };
+  // HCOMPRESS_1 has no decoder, so the pane must say so rather than showing a blank preview.
+  compressed.compressedImage = {
+    dimensions: [4200, 4100], bitpix: -32, algorithm: 'HCOMPRESS_1', supported: false,
+  };
   await harness.init({ hdus: [imageHdu(0, false), compressed] });
 
   const text = harness.nodes.dataPlaceholder.textContent;
   assert(text.includes('tile-compressed'), `expected a compressed-image notice, got: ${text}`);
   assert(text.includes('4200x4100'), 'the real image shape should be reported');
-  assert(text.includes('RICE_1'), 'the compression algorithm should be reported');
+  assert(text.includes('HCOMPRESS_1'), 'the compression algorithm should be reported');
   assert(!harness.nodes.dataPlaceholder.classList.contains('hidden'));
 
   // The HDU tree should show the image shape too, not the tile table's own NAXIS.
@@ -79,6 +83,23 @@ async function testCompressedImageHduExplainsItself() {
   const cells = compressedRow.querySelectorAll('td').map((cell) => cell.textContent);
   assert.strictEqual(cells[2], 'image (compressed)');
   assert.strictEqual(cells[3], '4200x4100');
+}
+
+// A codec we can decode must go down the normal image path, not the "cannot decode" notice.
+async function testDecodableCompressedImageRendersAsAnImage() {
+  const harness = createHarness();
+  const compressed = imageHdu(1, true);
+  compressed.compressedImage = {
+    dimensions: [1, 1], bitpix: -32, algorithm: 'RICE_1', supported: true,
+  };
+  await harness.init({ hdus: [imageHdu(0, false), compressed] });
+
+  assert(harness.nodes.dataPlaceholder.classList.contains('hidden'), 'no placeholder for a decodable HDU');
+  assert(!harness.nodes.imagePane.classList.contains('hidden'), 'the image pane should be shown');
+  assert(
+    harness.requests.some((request) => request.method === 'getImagePreview' && request.args.hduIndex === 1),
+    'a decodable compressed HDU should request an image preview'
+  );
 }
 
 async function testHeaderPanelOffersCopyAndMatchCount() {

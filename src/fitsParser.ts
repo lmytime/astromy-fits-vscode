@@ -1,6 +1,13 @@
 import { open, stat } from 'fs/promises';
 import type { FileHandle } from 'fs/promises';
 import * as path from 'path';
+import {
+	CompressedTileReader,
+	isSupportedCompression,
+	readCompressedImageLayout,
+	tileShapeAt,
+	type CompressedImageLayout,
+} from './fitsCompression';
 
 const BLOCK_SIZE = 2880;
 const CARD_SIZE = 80;
@@ -45,6 +52,8 @@ export interface CompressedImageInfo {
 	dimensions: number[];
 	bitpix?: number;
 	algorithm?: string;
+	/** False when the compression algorithm has no decoder here (currently HCOMPRESS_1). */
+	supported: boolean;
 }
 
 export interface FitsManifest {
@@ -203,11 +212,17 @@ export async function scanFitsManifest(filePath: string): Promise<FitsManifest> 
 			offset += byteLength;
 
 			const type = determineHduType(header, index);
-			const kind = determineHduKind(header, type, index);
 			const extName = readExtName(header);
-			const dimensions = readDimensions(header);
+			const compressedImage = readCompressedImageInfo(header);
+			// A decodable tile-compressed HDU is an image as far as the rest of the pipeline is
+			// concerned: its geometry comes from the Z* keywords, not from the tile table.
+			const decodable = Boolean(compressedImage?.supported);
+			const kind = decodable ? 'image' : determineHduKind(header, type, index);
+			const dimensions = decodable ? compressedImage!.dimensions : readDimensions(header);
 			const axes = readAxes(header, dimensions);
-			const bitpix = typeof header.BITPIX === 'number' ? header.BITPIX : undefined;
+			const bitpix = decodable
+				? compressedImage!.bitpix
+				: (typeof header.BITPIX === 'number' ? header.BITPIX : undefined);
 			const dataByteLength = calculateDataBytes(header, type, dimensions, bitpix);
 			const dataByteLengthPadded = padToBlock(dataByteLength);
 			const dataOffset = offset;
@@ -233,7 +248,7 @@ export async function scanFitsManifest(filePath: string): Promise<FitsManifest> 
 				isAsciiTable,
 				tableRowLength,
 				tableRowCount,
-				compressedImage: readCompressedImageInfo(header),
+				compressedImage,
 			});
 
 			offset += dataByteLengthPadded;
@@ -490,6 +505,20 @@ export async function loadSpectrumPreview(
 		const normalized = normalizeSpectrumPreviewRequest(hdu, headerBlock.header, request);
 		const bytesPerPixel = Math.abs(hdu.bitpix) / 8;
 		const values = new Float32Array(normalized.dimensions[normalized.spectralAxis]);
+		if (hdu.compressedImage?.supported) {
+			await readCompressedSpectrumValues(fileHandle, hdu, headerBlock.header, normalized, values);
+			return {
+				axis: normalized.spectralAxis,
+				axisMeta: buildSpectrumAxisMeta(hdu, normalized.spectralAxis),
+				axisValues: buildAxisWorldValues(headerBlock.header, normalized.spectralAxis, values.length),
+				values,
+				x: normalized.x,
+				y: normalized.y,
+				mode: normalized.mode,
+				radius: normalized.radius,
+				sampleCount: normalized.sampleCount,
+			};
+		}
 		const reader = new BufferedFileReader(fileHandle);
 		for (let spectralIndex = 0; spectralIndex < values.length; spectralIndex += 1) {
 			values[spectralIndex] = await readSpectrumValue(
@@ -762,6 +791,10 @@ async function readImageSlicePixels(
 	const pixels = new Float32Array(pixelCount);
 	const bytesPerPixel = Math.abs(hdu.bitpix!) / 8;
 
+	if (hdu.compressedImage?.supported) {
+		return readCompressedSlicePixels(fileHandle, hdu, header, request);
+	}
+
 	const reader = new BufferedFileReader(fileHandle);
 
 	if (request.collapse) {
@@ -797,6 +830,172 @@ async function readImageSlicePixels(
 		pixels[y * request.width + x] = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
 	});
 	return pixels;
+}
+
+/**
+ * Pull a 2-D slice out of a tile-compressed image. Only the tiles that intersect the slice are
+ * decoded, so previewing one plane of a large compressed cube stays cheap.
+ */
+async function readCompressedSlicePixels(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: NormalizedImageSliceRequest
+): Promise<Float32Array> {
+	const { layout, reader } = createCompressedTileReader(fileHandle, hdu, header);
+	const pixels = new Float32Array(request.width * request.height);
+	const coords = buildBaseCoordinates(request);
+
+	if (request.collapse) {
+		const totals = new Float64Array(pixels.length);
+		const counts = new Uint32Array(pixels.length);
+		for (let index = request.collapse.start; index <= request.collapse.end; index += 1) {
+			coords[request.collapse.axis] = index;
+			await forEachSlicePixel(request, async (x, y) => {
+				coords[request.xAxis] = x;
+				coords[request.yAxis] = y;
+				const value = await readCompressedPixel(reader, layout, coords);
+				if (Number.isFinite(value)) {
+					const pixelIndex = y * request.width + x;
+					totals[pixelIndex] += value;
+					counts[pixelIndex] += 1;
+				}
+			});
+		}
+		for (let index = 0; index < pixels.length; index += 1) {
+			if (!counts[index]) {
+				pixels[index] = Number.NaN;
+			} else {
+				pixels[index] = request.collapse.method === 'sum' ? totals[index] : totals[index] / counts[index];
+			}
+		}
+		return pixels;
+	}
+
+	// Fast path for the natural orientation: copy each tile's rows straight into the output
+	// instead of doing a tile lookup per pixel.
+	if (request.xAxis === 0 && request.yAxis === 1) {
+		await copyCompressedTilesIntoSlice(reader, layout, request, coords, pixels);
+		return pixels;
+	}
+
+	await forEachSlicePixel(request, async (x, y) => {
+		coords[request.xAxis] = x;
+		coords[request.yAxis] = y;
+		pixels[y * request.width + x] = await readCompressedPixel(reader, layout, coords);
+	});
+	return pixels;
+}
+
+async function copyCompressedTilesIntoSlice(
+	reader: CompressedTileReader,
+	layout: CompressedImageLayout,
+	request: NormalizedImageSliceRequest,
+	coords: number[],
+	pixels: Float32Array
+): Promise<void> {
+	const tileWidth = layout.tileShape[0];
+	const tileHeight = layout.tileShape[1];
+	const tileCoords = new Array<number>(layout.dimensions.length).fill(0);
+	for (let axis = 2; axis < layout.dimensions.length; axis += 1) {
+		tileCoords[axis] = Math.floor((coords[axis] ?? 0) / layout.tileShape[axis]);
+	}
+
+	for (let tileY = 0; tileY < Math.ceil(request.height / tileHeight); tileY += 1) {
+		for (let tileX = 0; tileX < Math.ceil(request.width / tileWidth); tileX += 1) {
+			tileCoords[0] = tileX;
+			tileCoords[1] = tileY;
+			const shape = tileShapeAt(layout, tileCoords);
+			if (shape[0] <= 0 || shape[1] <= 0) {
+				continue;
+			}
+			const tile = await reader.readTile(tileCoords);
+
+			// Skip past the higher axes that this slice holds fixed.
+			let base = 0;
+			let stride = shape[0] * shape[1];
+			for (let axis = 2; axis < layout.dimensions.length; axis += 1) {
+				base += ((coords[axis] ?? 0) - tileCoords[axis] * layout.tileShape[axis]) * stride;
+				stride *= shape[axis];
+			}
+
+			for (let row = 0; row < shape[1]; row += 1) {
+				const rowStart = base + row * shape[0];
+				pixels.set(
+					tile.subarray(rowStart, rowStart + shape[0]),
+					(tileY * tileHeight + row) * request.width + tileX * tileWidth
+				);
+			}
+		}
+	}
+}
+
+async function readCompressedSpectrumValues(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: NormalizedSpectrumPreviewRequest,
+	values: Float32Array
+): Promise<void> {
+	const { layout, reader } = createCompressedTileReader(fileHandle, hdu, header);
+	const coords = new Array<number>(request.dimensions.length).fill(0);
+	for (const [axis, index] of request.slices) {
+		coords[axis] = index;
+	}
+
+	for (let spectralIndex = 0; spectralIndex < values.length; spectralIndex += 1) {
+		coords[request.spectralAxis] = spectralIndex;
+		let total = 0;
+		let count = 0;
+		for (const row of request.sampleRows) {
+			coords[request.yAxis] = row.y;
+			for (let x = row.xStart; x <= row.xEnd; x += 1) {
+				coords[request.xAxis] = x;
+				const value = await readCompressedPixel(reader, layout, coords);
+				if (Number.isFinite(value)) {
+					total += value;
+					count += 1;
+				}
+			}
+		}
+		values[spectralIndex] = count ? total : Number.NaN;
+	}
+}
+
+function createCompressedTileReader(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>
+): { layout: CompressedImageLayout; reader: CompressedTileReader } {
+	const layout = readCompressedImageLayout(header);
+	if (!layout) {
+		throw new Error(`HDU ${hdu.index} is not a tile-compressed image.`);
+	}
+	return { layout, reader: new CompressedTileReader(fileHandle, hdu.dataOffset, layout) };
+}
+
+/** Locate the tile holding `coords`, then index into it. */
+async function readCompressedPixel(
+	reader: CompressedTileReader,
+	layout: CompressedImageLayout,
+	coords: number[]
+): Promise<number> {
+	const tileCoords = new Array<number>(layout.dimensions.length);
+	for (let axis = 0; axis < layout.dimensions.length; axis += 1) {
+		tileCoords[axis] = Math.floor((coords[axis] ?? 0) / layout.tileShape[axis]);
+	}
+
+	// Edge tiles are clipped, so the intra-tile strides come from the actual tile shape.
+	const shape = tileShapeAt(layout, tileCoords);
+	let offset = 0;
+	let stride = 1;
+	for (let axis = 0; axis < layout.dimensions.length; axis += 1) {
+		offset += ((coords[axis] ?? 0) - tileCoords[axis] * layout.tileShape[axis]) * stride;
+		stride *= shape[axis];
+	}
+
+	const tile = await reader.readTile(tileCoords);
+	return offset >= 0 && offset < tile.length ? tile[offset] : Number.NaN;
 }
 
 /**
@@ -1377,10 +1576,14 @@ function readCompressedImageInfo(header: Record<string, any>): CompressedImageIn
 	for (let axis = 1; axis <= axisCount; axis += 1) {
 		dimensions.push(typeof header[`ZNAXIS${axis}`] === 'number' ? header[`ZNAXIS${axis}`] : 0);
 	}
+	const algorithm = cleanHeaderString(header.ZCMPTYPE);
 	return {
 		dimensions,
 		bitpix: typeof header.ZBITPIX === 'number' ? header.ZBITPIX : undefined,
-		algorithm: cleanHeaderString(header.ZCMPTYPE),
+		algorithm,
+		supported: dimensions.length >= 2
+			&& dimensions.every(size => size > 0)
+			&& isSupportedCompression(algorithm ?? 'RICE_1'),
 	};
 }
 
