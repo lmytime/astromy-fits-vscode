@@ -4,72 +4,15 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com).
 
-## Unreleased
+## [0.6.0] - 2026-08-17
 
-### Fixed
-- Stop splitting header cards on a `/` that sits inside a quoted string. Values such as
-  `BUNIT = 'Jy/beam'` and `CUNIT3 = 'm/s'` were being truncated to `'Jy` and `'m`, which broke
-  brightness units and spectral-axis unit handling for radio and spectral data.
-- Support the OGIP `CONTINUE` long-string convention so header values longer than one card are
-  reassembled instead of being cut off at the `&`.
-- Ignore a `=` that appears past column 10, so a comment containing `=` is no longer mistaken for
-  a value indicator.
-- Make the `Min/Max` display scaling exact. It was estimated from a strided sample of at most
-  16384 pixels and could be wrong by orders of magnitude (a 4216x4243 HST frame reported a maximum
-  of 0.79 against a true maximum of 167.4).
-- Give binary-table columns their correct row footprint: variable-length array descriptors
-  (`P` = 8 bytes, `Q` = 16 bytes), bit arrays (`X` = ceil(repeat/8) bytes), and complex values
-  (`C` = 8 bytes, `M` = 16 bytes). Previously every column after a `P`/`Q` field was misaligned,
-  which corrupted Chandra `.rmf`/`.arf` tables and LSST-style catalogues.
-- Render `P`/`Q` and `X` columns as an element count and a bit string rather than `[unsupported]`.
-- Position ASCII table fields with `TBCOL` instead of packing `TFORM` widths end to end.
-- Strip NUL padding from character columns so values no longer show trailing `\0` bytes.
-- Only apply `BLANK` to integer `BITPIX`; the keyword has no meaning for floating point images.
-- Report the reference frame the header actually declares (`RADESYS`/`RADECSYS`, falling back to
-  `EQUINOX`) instead of labelling every WCS as ICRS, and show it in the coordinate readout.
-- Correct the pixel and RA/Dec readout, which was off by half a pixel. FITS coordinates refer to
-  pixel centres, so the centre of array element 0 is coordinate 1.0.
-- Scale the off-diagonal terms of the `PC` + `CDELT` fallback matrix by row, matching
-  `CDi_j = CDELTi * PCi_j`.
-- Reject out-of-range HDU indexes in `getImagePreview` and `getSpectrumPreview` with a clear
-  message instead of throwing on undefined.
-- Stop the cube collapse hotkey from swallowing `Ctrl`/`Cmd`+`C`, so header text and table cells
-  can be copied again. Collapse-selection mode also resets when the webview loses focus.
-- Fix flux-axis tick labels on the spectrum panel, where trailing-zero trimming turned `1000` into
-  `1`, `1500` into `15`, and `1020` into `102`.
-- Open multi-extension files on the first HDU that actually has previewable data instead of
-  landing on an empty primary HDU with "No preview is available".
-- Correct the footer, which read `MyFilter` instead of `MyFits`.
-- Deproject non-TAN celestial WCS properly. Every projection other than TAN was reduced to a plain
-  linear RA offset, dropping the `1/cos(dec)` term; on the shipped `RA---SIN` examples the RA
-  readout was off by up to 53 arcsec. SIN, ARC, STG and ZEA now use their exact inverses and agree
-  with `astropy.wcs` to under a microarcsecond; anything still unrecognised gets the `cos(dec)`
-  correction and is marked approximate.
-- Stop clipping the image status bar and the whole cube spectrum panel out of view in short editor
-  panes. `.image-pane` had a hard 320px floor inside an `overflow: hidden` container, so at a
-  460px editor height the readout rendered 209px past the visible area while the code still
-  believed it was on screen.
-- Give 4-D cubes a control for the axis that is neither displayed nor spectral (Stokes, usually).
-  It was pinned to plane 0 with no way to reach the other planes.
-- Honour `TSCALn`/`TZEROn` on binary-table columns. This is how FITS encodes unsigned integers, so
-  unsigned columns were displaying as negative numbers.
-- Treat `NAXISn = 0` as "no data unit", per the standard. Clamping the axis to length 1 invented a
-  phantom data block and pushed every following HDU offset out of alignment.
+This release is a correctness pass over the FITS reader and a rebuild of the interface.
 
-### Performance
-- Hoist the `DataView` and the `BSCALE`/`BZERO`/`BLANK` lookups out of the pixel decode loop.
-  Loading a 4216x4243 float image dropped from ~1510 ms to ~250 ms.
-- Serve the non-contiguous slice, collapse and spectrum reads from a sliding window instead of one
-  syscall per pixel, and walk the display axis with the larger storage stride on the outside.
-  Swapping the X/Y axes of a 500x500x86 ALMA cube dropped from ~5150 ms to ~85 ms, and a
-  position-velocity cut from ~860 ms to ~33 ms.
-- Skip the canvas backing-store reallocation on every pan/zoom frame when the viewport size has
-  not changed.
-- Debounce header search rendering so typing stays responsive on large headers.
-- Fold the stretch curve and colormap into a single lookup table instead of calling the colormap
-  sampler (and allocating two arrays) per pixel. Rebuilding the raster for a 17.9 Mpx image —
-  which happens on every stretch, colormap, invert and scale-mode change — went from ~15.4 s to
-  ~1.5 s, with at most a 1/255 per-channel difference from the previous output.
+Header, table and WCS parsing were checked against real archive data and, where a reference
+exists, against astropy: the tile-compression decoder and the pixel-to-sky transform both agree
+with it exactly on every file tested. Tile-compressed images, Bayer colour frames and CSV export
+are new. Files larger than the preview budget are now sampled down or paged from disk rather
+than refused, and the controls are drawn by the extension instead of the platform.
 
 ### Added
 - Decode tile-compressed images (`ZIMAGE = T`) so they preview as the images they are, rather
@@ -130,15 +73,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com).
 - Show a progress bar while an image or table page is being read.
 - Hand files that are not FITS back to the normal text editor. `.cat` in particular is claimed by
   this editor but is usually plain text, and opening one showed an empty preview with no way out.
-
-### Packaging
 - Rewrite `.vscodeignore` as an allowlist. The published `0.4.0` and `0.5.0` packages shipped
   `.npm-cache/` and `.history/` — 307 files and 37.7 MB uncompressed, of which roughly 1 MB was
   the extension. The package is now 11 files and 0.26 MB.
 - Give `.eslintrc.json` an `extends` block. Without one it applied six rules and reported almost
   nothing; `eslint:recommended` plus the TypeScript recommended set now run clean.
 
-### Fixed (UI)
+### Performance
+- Hoist the `DataView` and the `BSCALE`/`BZERO`/`BLANK` lookups out of the pixel decode loop.
+  Loading a 4216x4243 float image dropped from ~1510 ms to ~250 ms.
+- Serve the non-contiguous slice, collapse and spectrum reads from a sliding window instead of one
+  syscall per pixel, and walk the display axis with the larger storage stride on the outside.
+  Swapping the X/Y axes of a 500x500x86 ALMA cube dropped from ~5150 ms to ~85 ms, and a
+  position-velocity cut from ~860 ms to ~33 ms.
+- Skip the canvas backing-store reallocation on every pan/zoom frame when the viewport size has
+  not changed.
+- Debounce header search rendering so typing stays responsive on large headers.
+- Fold the stretch curve and colormap into a single lookup table instead of calling the colormap
+  sampler (and allocating two arrays) per pixel. Rebuilding the raster for a 17.9 Mpx image —
+  which happens on every stretch, colormap, invert and scale-mode change — went from ~15.4 s to
+  ~1.5 s, with at most a 1/255 per-channel difference from the previous output.
+
+### Fixed
+- Stop splitting header cards on a `/` that sits inside a quoted string. Values such as
+  `BUNIT = 'Jy/beam'` and `CUNIT3 = 'm/s'` were being truncated to `'Jy` and `'m`, which broke
+  brightness units and spectral-axis unit handling for radio and spectral data.
+- Support the OGIP `CONTINUE` long-string convention so header values longer than one card are
+  reassembled instead of being cut off at the `&`.
+- Ignore a `=` that appears past column 10, so a comment containing `=` is no longer mistaken for
+  a value indicator.
+- Make the `Min/Max` display scaling exact. It was estimated from a strided sample of at most
+  16384 pixels and could be wrong by orders of magnitude (a 4216x4243 HST frame reported a maximum
+  of 0.79 against a true maximum of 167.4).
+- Give binary-table columns their correct row footprint: variable-length array descriptors
+  (`P` = 8 bytes, `Q` = 16 bytes), bit arrays (`X` = ceil(repeat/8) bytes), and complex values
+  (`C` = 8 bytes, `M` = 16 bytes). Previously every column after a `P`/`Q` field was misaligned,
+  which corrupted Chandra `.rmf`/`.arf` tables and LSST-style catalogues.
+- Render `P`/`Q` and `X` columns as an element count and a bit string rather than `[unsupported]`.
+- Position ASCII table fields with `TBCOL` instead of packing `TFORM` widths end to end.
+- Strip NUL padding from character columns so values no longer show trailing `\0` bytes.
+- Only apply `BLANK` to integer `BITPIX`; the keyword has no meaning for floating point images.
+- Report the reference frame the header actually declares (`RADESYS`/`RADECSYS`, falling back to
+  `EQUINOX`) instead of labelling every WCS as ICRS, and show it in the coordinate readout.
+- Correct the pixel and RA/Dec readout, which was off by half a pixel. FITS coordinates refer to
+  pixel centres, so the centre of array element 0 is coordinate 1.0.
+- Scale the off-diagonal terms of the `PC` + `CDELT` fallback matrix by row, matching
+  `CDi_j = CDELTi * PCi_j`.
+- Reject out-of-range HDU indexes in `getImagePreview` and `getSpectrumPreview` with a clear
+  message instead of throwing on undefined.
+- Stop the cube collapse hotkey from swallowing `Ctrl`/`Cmd`+`C`, so header text and table cells
+  can be copied again. Collapse-selection mode also resets when the webview loses focus.
+- Fix flux-axis tick labels on the spectrum panel, where trailing-zero trimming turned `1000` into
+  `1`, `1500` into `15`, and `1020` into `102`.
+- Open multi-extension files on the first HDU that actually has previewable data instead of
+  landing on an empty primary HDU with "No preview is available".
+- Correct the footer, which read `MyFilter` instead of `MyFits`.
+- Deproject non-TAN celestial WCS properly. Every projection other than TAN was reduced to a plain
+  linear RA offset, dropping the `1/cos(dec)` term; on the shipped `RA---SIN` examples the RA
+  readout was off by up to 53 arcsec. SIN, ARC, STG and ZEA now use their exact inverses and agree
+  with `astropy.wcs` to under a microarcsecond; anything still unrecognised gets the `cos(dec)`
+  correction and is marked approximate.
+- Stop clipping the image status bar and the whole cube spectrum panel out of view in short editor
+  panes. `.image-pane` had a hard 320px floor inside an `overflow: hidden` container, so at a
+  460px editor height the readout rendered 209px past the visible area while the code still
+  believed it was on screen.
+- Give 4-D cubes a control for the axis that is neither displayed nor spectral (Stokes, usually).
+  It was pinned to plane 0 with no way to reach the other planes.
+- Honour `TSCALn`/`TZEROn` on binary-table columns. This is how FITS encodes unsigned integers, so
+  unsigned columns were displaying as negative numbers.
+- Treat `NAXISn = 0` as "no data unit", per the standard. Clamping the axis to length 1 invented a
+  phantom data block and pushed every following HDU offset out of alignment.
 - Move the `.hidden` rule to the end of the stylesheet. It ties on specificity with the toolbar
   rules that declare `display: ... !important`, so source order decided, and while it sat above
   them adding the class did nothing -- which is why the Bayer, colormap and Invert controls kept
