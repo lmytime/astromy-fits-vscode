@@ -27,6 +27,71 @@ async function run() {
   await testZeroLengthAxisMeansNoData();
   await testCsvExportQuotesWhatItMust();
   await testOversizedTableIsRefusedWithAClearMessage();
+  await testZScaleTracksTheSkyNotTheBrightTail();
+  await testScaleSampleCoversTheWholeFrame();
+}
+
+// The point of zscale is that it fits the sky and rejects the bright tail, so a frame that is
+// mostly faint background with a few bright sources gets limits near the background -- not a
+// range stretched to the sources, which is what a percentile cut gives.
+async function testZScaleTracksTheSkyNotTheBrightTail() {
+  const width = 200;
+  const height = 200;
+  await withImage(
+    {
+      bitpix: -32,
+      dimensions: [width, height],
+      valueAt: ([x, y]) => {
+        // A tight background plus bright pixels covering about 7% of the frame -- enough to sit
+        // above the 95th percentile, so a percentile-based approximation is dragged into the
+        // bright regime, while still well inside what rejection can discard.
+        const background = 100 + ((x * 7 + y * 13) % 11);
+        const isSource = (x * 3 + y * 5) % 15 === 0;
+        return isSource ? 100000 : background;
+      },
+    },
+    async (filePath, manifest) => {
+      const preview = await parser.loadImageSlicePreview(filePath, manifest.hdus[0], {});
+      const [low, high] = preview.scaleModes.zscale;
+      const [, maximum] = preview.scaleModes.minmax;
+
+      assert.strictEqual(maximum, 100000, 'the sources are still in the data');
+      const [, percentileHigh] = preview.scaleModes.pct95;
+      assert(
+        percentileHigh > 1000,
+        `the fixture must actually drag the percentiles up; got ${percentileHigh}`
+      );
+      assert(
+        high < 1000,
+        `zscale should sit near the background, not the sources; got ${low}..${high}`
+      );
+      assert(low < 115 && high > 100, `zscale should bracket the background; got ${low}..${high}`);
+    }
+  );
+}
+
+// A single flat stride through the array can land on the same few columns forever, so a frame
+// whose columns differ must still be sampled across its full width.
+async function testScaleSampleCoversTheWholeFrame() {
+  // 1024x1024 is the size that exposes the old behaviour: a flat stride of
+  // floor(1048576 / 16384) = 64 divides the width, so it only ever visited columns that are
+  // multiples of 64 -- 16 columns out of 1024. The bright band below sits at columns 33-48,
+  // which such a walk never reaches, and is wide enough (1.6% of the frame) to move the 99th
+  // percentile once it is actually sampled.
+  const width = 1024;
+  const height = 1024;
+  await withImage(
+    {
+      bitpix: -32,
+      dimensions: [width, height],
+      valueAt: ([x]) => (x >= 33 && x <= 48 ? 500 : 1),
+    },
+    async (filePath, manifest) => {
+      const preview = await parser.loadImageSlicePreview(filePath, manifest.hdus[0], {});
+      const [, high] = preview.scaleModes.pct99;
+      assert(high > 100, `the bright columns must reach the percentile limits; got ${high}`);
+    }
+  );
 }
 
 // CSV must survive a round trip through a real parser: multi-element cells contain commas and
