@@ -47,6 +47,16 @@ body,
     min-height: 0 !important;
     opacity: 0;
     overflow: hidden;
+    /* visibility, not just zero height: otherwise the collapsed tree and header search stay in
+       the tab order and Tab lands on controls the user cannot see. */
+    visibility: hidden;
+}
+
+.left-container tr:focus-visible,
+.title:focus-visible,
+.image-viewport:focus-visible {
+    outline: 2px solid var(--vscode-focusBorder);
+    outline-offset: -2px;
 }
 
 .left-container {

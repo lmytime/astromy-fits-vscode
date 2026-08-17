@@ -177,10 +177,10 @@
             const zoomGroup = document.createElement('div');
             zoomGroup.className = 'image-toolbar-group';
 
-            this.fitButton = createToolbarButton('Fit');
-            this.oneToOneButton = createToolbarButton('100%');
-            this.zoomOutButton = createToolbarButton('-');
-            this.zoomInButton = createToolbarButton('+');
+            this.fitButton = createToolbarButton('Fit', 'Fit the image to the viewport');
+            this.oneToOneButton = createToolbarButton('100%', 'Show the image at actual size');
+            this.zoomOutButton = createToolbarButton('-', 'Zoom out');
+            this.zoomInButton = createToolbarButton('+', 'Zoom in');
             zoomGroup.append(this.fitButton, this.oneToOneButton, this.zoomOutButton, this.zoomInButton);
 
             const controlsGroup = document.createElement('div');
@@ -196,13 +196,13 @@
                 ['pct9995', '99.95%'],
                 ['pct9999', '99.99%'],
                 ['minmax', 'Min/Max'],
-            ]);
+            ], 'Display scale limits');
             this.stretchSelect = createToolbarSelect([
                 ['linear', 'Linear'],
                 ['sqrt', 'Sqrt'],
                 ['log', 'Log'],
                 ['asinh', 'Asinh'],
-            ]);
+            ], 'Stretch function');
             this.colorSelect = createToolbarSelect([
                 ['gray', 'Gray'],
                 ['viridis', 'Viridis'],
@@ -212,8 +212,8 @@
                 ['cividis', 'Cividis'],
                 ['cubehelix', 'Cubehelix'],
                 ['coolwarm', 'CoolWarm'],
-            ]);
-            this.invertButton = createToolbarButton('Invert');
+            ], 'Colormap');
+            this.invertButton = createToolbarButton('Invert', 'Invert the colormap');
 
             controlsGroup.append(
                 this.scaleSelect,
@@ -225,6 +225,12 @@
 
             this.viewport = document.createElement('div');
             this.viewport.className = 'image-viewport';
+            this.viewport.setAttribute('tabindex', '0');
+            this.viewport.setAttribute('role', 'img');
+            this.viewport.setAttribute(
+                'aria-label',
+                'FITS image. Arrow keys pan, plus and minus zoom, F fits to view, 1 shows actual size.'
+            );
             this.canvas.className = 'image-canvas';
             this.loadingOverlay = document.createElement('div');
             this.loadingOverlay.className = 'image-loading hidden';
@@ -344,12 +350,46 @@
                 this._renderStatus();
             });
 
+            this.viewport.addEventListener('keydown', (event) => this._handleKeyDown(event));
+
             if (window.ResizeObserver) {
                 this.resizeObserver = new ResizeObserver(() => this.resize());
                 this.resizeObserver.observe(this.viewport);
             } else {
                 window.addEventListener('resize', () => this.resize());
             }
+        }
+
+        _handleKeyDown(event) {
+            if (!this.imageState || event.ctrlKey || event.metaKey || event.altKey) {
+                return;
+            }
+            // Pan by a tenth of the viewport, or a single screen pixel with Shift held.
+            const step = event.shiftKey ? 1 : Math.max(16, Math.round(this.viewport.clientWidth / 10));
+            const pan = (dx, dy) => {
+                this.offsetX += dx;
+                this.offsetY += dy;
+                this.fitMode = false;
+                this._render();
+                this._renderStatus();
+            };
+
+            switch (event.key) {
+                case 'ArrowLeft': pan(step, 0); break;
+                case 'ArrowRight': pan(-step, 0); break;
+                case 'ArrowUp': pan(0, step); break;
+                case 'ArrowDown': pan(0, -step); break;
+                case '+':
+                case '=': this.zoomIn(); break;
+                case '-':
+                case '_': this.zoomOut(); break;
+                case '0':
+                case 'f':
+                case 'F': this.fitToView(); break;
+                case '1': this.zoomToActual(); break;
+                default: return;
+            }
+            event.preventDefault?.();
         }
 
         _handleCursorMove(offsetX, offsetY) {
@@ -590,17 +630,26 @@
         }
     }
 
-    function createToolbarButton(label) {
+    function createToolbarButton(label, accessibleName) {
         const button = document.createElement('button');
         button.type = 'button';
         button.className = 'image-toolbar-button';
         button.textContent = label;
+        if (accessibleName) {
+            // "-", "+" and "100%" are not names a screen reader can make sense of on their own.
+            button.setAttribute('aria-label', accessibleName);
+            button.title = accessibleName;
+        }
         return button;
     }
 
-    function createToolbarSelect(options) {
+    function createToolbarSelect(options, accessibleName) {
         const select = document.createElement('select');
         select.className = 'image-toolbar-select';
+        if (accessibleName) {
+            select.setAttribute('aria-label', accessibleName);
+            select.title = accessibleName;
+        }
         options.forEach(([value, label]) => {
             const option = document.createElement('option');
             option.value = value;

@@ -116,7 +116,14 @@
             this.spectrumCollapseKeyDown = false;
             this.spectrumDrag = null;
 
+            this.titleEl.setAttribute('tabindex', '0');
             this.titleEl.addEventListener('click', () => this.toggleTopPanel());
+            this.titleEl.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                    event.preventDefault?.();
+                    this.toggleTopPanel();
+                }
+            });
             this._registerSplitters();
             this._registerSpectrumEvents();
         }
@@ -144,13 +151,44 @@
 
             this.selectedIndex = index;
             this.rowElements.forEach((row) => {
-                row.classList.toggle('selected', Number(row.dataset.index) === index);
+                const isSelected = Number(row.dataset.index) === index;
+                row.classList.toggle('selected', isSelected);
+                row.setAttribute('aria-selected', String(isSelected));
+                row.setAttribute('tabindex', isSelected ? '0' : '-1');
             });
 
             await Promise.all([
                 this._renderHeader(index),
                 this._renderData(index),
             ]);
+        }
+
+        _handleHduRowKeyDown(event, index) {
+            const key = event.key;
+            if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+                event.preventDefault?.();
+                void this.selectHdu(index);
+                return;
+            }
+
+            const offsets = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 };
+            let target = null;
+            if (key in offsets) {
+                target = index + offsets[key];
+            } else if (key === 'Home') {
+                target = 0;
+            } else if (key === 'End') {
+                target = this.rowElements.length - 1;
+            }
+            if (target === null) {
+                return;
+            }
+
+            event.preventDefault?.();
+            const clamped = clampInteger(target, 0, Math.max(0, this.rowElements.length - 1));
+            void this.selectHdu(clamped);
+            const row = this.rowElements[clamped];
+            row?.focus?.();
         }
 
         toggleTopPanel() {
@@ -396,10 +434,17 @@
             thead.appendChild(headerRow);
             table.appendChild(thead);
 
+            table.setAttribute('role', 'grid');
+            table.setAttribute('aria-label', 'HDUs in this file');
+
             const tbody = document.createElement('tbody');
             this.manifest.hdus.forEach((hdu) => {
                 const row = document.createElement('tr');
                 row.dataset.index = String(hdu.index);
+                // Roving tabindex: one stop for the whole list, arrows move within it.
+                row.setAttribute('tabindex', hdu.index === 0 ? '0' : '-1');
+                row.setAttribute('role', 'row');
+                row.setAttribute('aria-selected', 'false');
 
                 const extensionLabel = hdu.index === 0 ? 'PRIMARY' : (hdu.extName || 'EXTENSION');
                 const typeLabel = hdu.compressedImage
@@ -415,6 +460,9 @@
 
                 row.addEventListener('click', () => {
                     void this.selectHdu(hdu.index);
+                });
+                row.addEventListener('keydown', (event) => {
+                    this._handleHduRowKeyDown(event, hdu.index);
                 });
                 tbody.appendChild(row);
             });

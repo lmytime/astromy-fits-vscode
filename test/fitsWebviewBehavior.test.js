@@ -24,6 +24,53 @@ async function run() {
   await testFailedPreviewOffersRetry();
   await testStalledRequestEventuallyRejects();
   await testTableOffersCsvExportOfTheCurrentView();
+  await testHduTreeIsKeyboardOperable();
+  await testCollapseToggleIsKeyboardOperable();
+}
+
+// The HDU tree was mouse-only: rows could not be reached or activated from the keyboard.
+async function testHduTreeIsKeyboardOperable() {
+  const harness = createHarness();
+  await harness.init({ hdus: [imageHdu(0, true), imageHdu(1, true), imageHdu(2, true)] });
+
+  const rows = harness.nodes.leftContainer.querySelectorAll('tr').filter((row) => row.dataset.index !== undefined);
+  assert.strictEqual(rows.length, 3);
+
+  // Exactly one row is a tab stop, and it is the selected one.
+  const tabStops = rows.filter((row) => row.attributes.tabindex === '0');
+  assert.strictEqual(tabStops.length, 1, 'the tree should be a single tab stop');
+  assert.strictEqual(tabStops[0].dataset.index, '0');
+  assert.strictEqual(rows[0].attributes['aria-selected'], 'true');
+
+  rows[0].listeners.keydown({ key: 'ArrowDown', preventDefault() {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.strictEqual(selectedHduIndex(harness), 1, 'ArrowDown moves to the next HDU');
+  assert.strictEqual(rows[1].attributes.tabindex, '0');
+  assert.strictEqual(rows[0].attributes.tabindex, '-1');
+
+  rows[1].listeners.keydown({ key: 'End', preventDefault() {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.strictEqual(selectedHduIndex(harness), 2, 'End jumps to the last HDU');
+
+  rows[2].listeners.keydown({ key: 'Enter', preventDefault() {} });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.strictEqual(selectedHduIndex(harness), 2, 'Enter activates the focused HDU');
+}
+
+async function testCollapseToggleIsKeyboardOperable() {
+  const harness = createHarness();
+  await harness.init({ hdus: [imageHdu(0, true), imageHdu(1, true)] });
+
+  const title = harness.nodes.title;
+  assert.strictEqual(title.attributes.tabindex, '0', 'the toggle claims role=button, so it must be focusable');
+  assert.strictEqual(title.attributes['aria-expanded'], 'true');
+
+  title.listeners.keydown({ key: 'Enter', preventDefault() {} });
+  assert(harness.nodes.topContainer.classList.contains('collapsed'));
+  assert.strictEqual(title.attributes['aria-expanded'], 'false');
+
+  title.listeners.keydown({ key: ' ', preventDefault() {} });
+  assert(!harness.nodes.topContainer.classList.contains('collapsed'));
 }
 
 // A failed preview used to leave a bare error string with no way forward.
