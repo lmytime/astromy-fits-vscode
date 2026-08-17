@@ -1,0 +1,224 @@
+// Tests for colour-filter-array (Bayer) rendering in media/simpleFitsImagePreview.js.
+//
+// The mosaic is indexed in FITS array coordinates, where row 0 is the first row stored and
+// therefore the bottom of the displayed image. Getting that convention wrong still produces a
+// picture, just one with the colours wrong and a fine checkerboard through it, so the phase is
+// asserted explicitly here.
+const assert = require('assert');
+const { readFileSync } = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+function run() {
+  const viewer = loadViewer();
+
+  testPatternsMapToTheRightChannels(viewer);
+  testPatternPhaseFollowsFitsRowOrder(viewer);
+  testOffsetsShiftTheMosaic(viewer);
+  testMonoModeIgnoresTheMosaic(viewer);
+  testChannelBalanceNeutralisesACast(viewer);
+  testControlsAppearOnlyForBayerFrames(viewer);
+}
+
+// A 4x4 frame whose red, green and blue sites each hold a distinct constant. Every channel is
+// then flat, so the auto-levels balance is the identity and the raw values survive to the output.
+function renderMosaic(viewer, { pattern, values, width = 4, height = 4, xOffset = 0, yOffset = 0, mode = 'color' }) {
+  const pixels = new Float32Array(width * height);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      pixels[y * width + x] = values(x, y);
+    }
+  }
+
+  const instance = Object.create(viewer.window.SimpleFitsImagePreview.prototype);
+  instance.imageState = {
+    width,
+    height,
+    pixels,
+    scaleModes: { minmax: [0, 400] },
+    bayer: { pattern, xOffset, yOffset },
+    bunit: '',
+  };
+  instance.scaleMode = 'minmax';
+  instance.stretchMode = 'linear';
+  instance.colorMap = 'gray';
+  instance.invertColorMap = false;
+  instance.bayerMode = mode;
+
+  let captured = null;
+  instance.offscreenCanvas = { width: 0, height: 0 };
+  instance.offscreenContext = { putImageData: (data) => { captured = data; } };
+  instance._rebuildRaster();
+
+  return {
+    width,
+    height,
+    // Sample by display coordinates, which run top-down.
+    at: (x, displayY) => {
+      const index = (displayY * width + x) * 4;
+      return [captured.data[index], captured.data[index + 1], captured.data[index + 2]];
+    },
+  };
+}
+
+const CHANNEL_VALUES = [300, 200, 100];
+
+/** Channel of each cell of the 2x2 mosaic, in FITS array order. */
+const LAYOUTS = {
+  RGGB: [0, 1, 1, 2],
+  BGGR: [2, 1, 1, 0],
+  GRBG: [1, 0, 2, 1],
+  GBRG: [1, 2, 0, 1],
+};
+
+function testPatternsMapToTheRightChannels(viewer) {
+  for (const [pattern, layout] of Object.entries(LAYOUTS)) {
+    const channelAt = (x, y) => layout[(y & 1) * 2 + (x & 1)];
+    const rendered = renderMosaic(viewer, {
+      pattern,
+      values: (x, y) => CHANNEL_VALUES[channelAt(x, y)],
+    });
+
+    // Interior pixel, away from the edge clamping. Display row 1 is FITS row height-2.
+    const [red, green, blue] = rendered.at(1, 1);
+    assert.deepStrictEqual(
+      [red, green, blue],
+      [191, 128, 64],
+      `${pattern}: expected the constant per-channel values to survive demosaicing`
+    );
+  }
+}
+
+// The decisive check: an image whose bottom FITS row starts with red must render red at the
+// bottom of the display, not the top.
+function testPatternPhaseFollowsFitsRowOrder(viewer) {
+  const height = 4;
+  // Red only in FITS row 0 (the bottom display row), zero everywhere else.
+  const rendered = renderMosaic(viewer, {
+    pattern: 'RGGB',
+    height,
+    values: (x, y) => (y === 0 && x % 2 === 0 ? 400 : 0),
+  });
+
+  const bottom = rendered.at(0, height - 1);
+  const top = rendered.at(0, 0);
+  assert(bottom[0] > 200, `expected red at the bottom display row, got ${bottom}`);
+  assert.strictEqual(top[0], 0, `expected no red at the top display row, got ${top}`);
+}
+
+function testOffsetsShiftTheMosaic(viewer) {
+  const layout = LAYOUTS.RGGB;
+  // XBAYROFF = 1 shifts the pattern by one column, which is the same as reading GRBG.
+  const withOffset = renderMosaic(viewer, {
+    pattern: 'RGGB',
+    xOffset: 1,
+    values: (x, y) => CHANNEL_VALUES[LAYOUTS.GRBG[(y & 1) * 2 + (x & 1)]],
+  });
+  const withoutOffset = renderMosaic(viewer, {
+    pattern: 'GRBG',
+    values: (x, y) => CHANNEL_VALUES[LAYOUTS.GRBG[(y & 1) * 2 + (x & 1)]],
+  });
+  assert.deepStrictEqual(withOffset.at(1, 1), withoutOffset.at(1, 1));
+  assert.notDeepStrictEqual(layout, LAYOUTS.GRBG);
+}
+
+function testMonoModeIgnoresTheMosaic(viewer) {
+  const rendered = renderMosaic(viewer, {
+    pattern: 'RGGB',
+    mode: 'mono',
+    values: (x, y) => CHANNEL_VALUES[LAYOUTS.RGGB[(y & 1) * 2 + (x & 1)]],
+  });
+  const [red, green, blue] = rendered.at(1, 1);
+  assert.strictEqual(red, green, 'mono mode must render a grey ramp');
+  assert.strictEqual(green, blue, 'mono mode must render a grey ramp');
+}
+
+// Green sensels are usually the most sensitive, so an unbalanced demosaic renders a green cast.
+function testChannelBalanceNeutralisesACast(viewer) {
+  const layout = LAYOUTS.RGGB;
+  // A gradient so each channel has a real spread, with green scaled far higher than red or blue.
+  const gains = [1, 4, 1];
+  const rendered = renderMosaic(viewer, {
+    pattern: 'RGGB',
+    width: 32,
+    height: 32,
+    values: (x, y) => {
+      const channel = layout[(y & 1) * 2 + (x & 1)];
+      return (20 + (x + y) * 3) * gains[channel];
+    },
+  });
+
+  const [red, green, blue] = rendered.at(15, 15);
+  assert(
+    Math.abs(green - red) <= 6 && Math.abs(green - blue) <= 6,
+    `expected the balance to remove the green cast, got ${[red, green, blue]}`
+  );
+}
+
+function testControlsAppearOnlyForBayerFrames(viewer) {
+  const instance = Object.create(viewer.window.SimpleFitsImagePreview.prototype);
+  const control = () => ({ classes: new Set(), value: '', classList: {
+    add(name) { this.owner.classes.add(name); },
+    remove(name) { this.owner.classes.delete(name); },
+    toggle(name, force) { if (force) { this.owner.classes.add(name); } else { this.owner.classes.delete(name); } },
+    contains(name) { return this.owner.classes.has(name); },
+  } });
+  const make = () => { const node = control(); node.classList.owner = node; return node; };
+
+  instance.bayerSelect = make();
+  instance.colorSelect = make();
+  instance.invertButton = make();
+
+  instance.imageState = { bayer: null };
+  instance.bayerMode = 'color';
+  instance._syncBayerControls();
+  assert(instance.bayerSelect.classList.contains('hidden'), 'a mono frame must not show Bayer controls');
+  assert(!instance.colorSelect.classList.contains('hidden'), 'a mono frame keeps its colormap');
+
+  instance.imageState = { bayer: { pattern: 'RGGB', xOffset: 0, yOffset: 0 } };
+  instance._syncBayerControls();
+  assert(!instance.bayerSelect.classList.contains('hidden'), 'a Bayer frame shows the mode control');
+  assert(instance.colorSelect.classList.contains('hidden'), 'the colormap does not apply in colour mode');
+  assert(instance.invertButton.classList.contains('hidden'));
+
+  instance.bayerMode = 'mono';
+  instance._syncBayerControls();
+  assert(!instance.bayerSelect.classList.contains('hidden'));
+  assert(!instance.colorSelect.classList.contains('hidden'), 'mono mode brings the colormap back');
+}
+
+function loadViewer() {
+  const stubElement = () => ({
+    getContext: () => ({
+      save() {}, restore() {}, setTransform() {}, clearRect() {}, fillRect() {},
+      drawImage() {}, strokeRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() {}, fillText() {}, putImageData() {}, translate() {}, rotate() {},
+    }),
+    classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+    style: {}, append() {}, appendChild() {}, addEventListener() {}, setAttribute() {},
+  });
+  const context = {
+    window: { devicePixelRatio: 1, addEventListener() {} },
+    document: { createElement: stubElement, body: {} },
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    console, Math, Number, String, Array, JSON, Boolean, Object, Map,
+    Uint8ClampedArray, Float32Array,
+    ImageData: class {
+      constructor(width, height) {
+        this.width = width;
+        this.height = height;
+        this.data = new Uint8ClampedArray(width * height * 4);
+      }
+    },
+  };
+  context.global = context;
+  vm.createContext(context);
+  vm.runInContext(
+    readFileSync(path.join(__dirname, '..', 'media', 'simpleFitsImagePreview.js'), 'utf8'),
+    context,
+    { filename: 'simpleFitsImagePreview.js' }
+  );
+  return context;
+}
+
+run();

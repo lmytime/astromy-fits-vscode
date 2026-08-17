@@ -64,6 +64,19 @@ export interface FitsManifest {
 	hdus: HduManifest[];
 }
 
+export type BayerPattern = 'RGGB' | 'BGGR' | 'GRBG' | 'GBRG';
+
+/**
+ * A colour-filter-array frame from a one-shot-colour camera: a single mono plane where each
+ * pixel sits under a red, green or blue filter according to a repeating 2x2 pattern.
+ */
+export interface BayerInfo {
+	pattern: BayerPattern;
+	/** XBAYROFF/YBAYROFF: where the pattern starts relative to the first stored pixel. */
+	xOffset: number;
+	yOffset: number;
+}
+
 export interface ImagePreviewData {
 	width: number;
 	height: number;
@@ -73,6 +86,8 @@ export interface ImagePreviewData {
 	defaultStretch: 'linear';
 	wcs: LinearCelestialWcs | null;
 	bunit?: string;
+	/** Set when the HDU is a Bayer-mosaiced colour frame and the view can be demosaiced. */
+	bayer?: BayerInfo | null;
 	displayAxes?: { x: number; y: number };
 	sliceAxes?: ImageSliceAxis[];
 	collapse?: ImageCollapseSummary | null;
@@ -327,6 +342,7 @@ export async function loadImagePreview(filePath: string, hdu: HduManifest): Prom
 				defaultStretch: 'linear',
 				wcs: extractCelestialWcs(headerBlock.header),
 				bunit: cleanHeaderString(headerBlock.header.BUNIT),
+				bayer: readBayerInfo(headerBlock.header),
 			};
 		} finally {
 			await fileHandle.close();
@@ -540,6 +556,11 @@ export async function loadImageSlicePreview(
 			defaultStretch: 'linear',
 			wcs: extractCelestialWcsForAxes(headerBlock.header, sliceRequest.xAxis, sliceRequest.yAxis),
 			bunit: cleanHeaderString(headerBlock.header.BUNIT),
+			// The mosaic only lines up when the two detector axes are the ones on screen, in
+			// their natural order; a transposed or collapsed view is no longer a Bayer grid.
+			bayer: sliceRequest.xAxis === 0 && sliceRequest.yAxis === 1 && !sliceRequest.collapse
+				? readBayerInfo(headerBlock.header)
+				: null,
 			displayAxes: {
 				x: sliceRequest.xAxis,
 				y: sliceRequest.yAxis,
@@ -1655,6 +1676,32 @@ function readCompressedImageInfo(header: Record<string, any>): CompressedImageIn
 			&& dimensions.every(size => size > 0)
 			&& isSupportedCompression(algorithm ?? 'RICE_1'),
 	};
+}
+
+const BAYER_PATTERNS = new Set(['RGGB', 'BGGR', 'GRBG', 'GBRG']);
+
+/**
+ * Recognise a colour-filter-array frame. BAYERPAT is what astronomy cameras and their capture
+ * software write; COLORTYP appears in some older files with the same values.
+ */
+function readBayerInfo(header: Record<string, any>): BayerInfo | null {
+	const declared = cleanHeaderString(header.BAYERPAT)
+		?? cleanHeaderString(header.BAYERPATT)
+		?? cleanHeaderString(header.COLORTYP);
+	const pattern = declared?.toUpperCase();
+	if (!pattern || !BAYER_PATTERNS.has(pattern)) {
+		return null;
+	}
+	return {
+		pattern: pattern as BayerPattern,
+		xOffset: normalizeBayerOffset(header.XBAYROFF),
+		yOffset: normalizeBayerOffset(header.YBAYROFF),
+	};
+}
+
+function normalizeBayerOffset(value: unknown): number {
+	const offset = asNumber(value);
+	return typeof offset === 'number' ? ((Math.trunc(offset) % 2) + 2) % 2 : 0;
 }
 
 function readDimensions(header: Record<string, any>): number[] {

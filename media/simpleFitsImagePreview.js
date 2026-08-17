@@ -23,6 +23,7 @@
             this.lastWorld = null;
             this.apertureOverlay = null;
             this.sexagesimal = false;
+            this.bayerMode = 'color';
 
             this._build();
             this._bindEvents();
@@ -45,6 +46,8 @@
             this.colorSelect.value = 'gray';
             this.invertColorMap = false;
             this.invertButton.classList.remove('is-active');
+            this.bayerMode = 'color';
+            this._syncBayerControls();
             this.toolbar.classList.add('hidden');
             this._resizeCanvas();
             this._clearCanvas();
@@ -74,6 +77,7 @@
                 scaleModes: payload.scaleModes,
                 wcs: payload.wcs || null,
                 bunit: payload.bunit || '',
+                bayer: payload.bayer || null,
             };
 
             if (!preserveView) {
@@ -85,10 +89,15 @@
             } else if (!this.imageState.scaleModes[this.scaleMode]) {
                 this.scaleMode = payload.defaultScaleMode || 'zscale';
             }
+            if (!preserveView) {
+                // Default a colour frame to colour; a mono frame never has the control at all.
+                this.bayerMode = 'color';
+            }
             this.scaleSelect.value = this.scaleMode;
             this.stretchSelect.value = this.stretchMode;
             this.colorSelect.value = this.colorMap;
             this.invertButton.classList.toggle('is-active', this.invertColorMap);
+            this._syncBayerControls();
             this.cursorSample = null;
             this.lastWorld = null;
             this.loadingOverlay.classList.add('hidden');
@@ -100,6 +109,25 @@
                 this.fitToView();
             }
             this._renderStatus();
+        }
+
+        /** True when the current frame is a Bayer mosaic and the user is viewing it in colour. */
+        _isBayerColor() {
+            return Boolean(this.imageState && this.imageState.bayer) && this.bayerMode === 'color';
+        }
+
+        /**
+         * Bayer controls appear only for Bayer frames, and the colormap controls disappear while
+         * such a frame is shown in colour, where they have nothing to act on.
+         */
+        _syncBayerControls() {
+            const isBayer = Boolean(this.imageState && this.imageState.bayer);
+            this.bayerSelect.classList.toggle('hidden', !isBayer);
+            this.bayerSelect.value = this.bayerMode;
+
+            const hideColorMap = isBayer && this.bayerMode === 'color';
+            this.colorSelect.classList.toggle('hidden', hideColorMap);
+            this.invertButton.classList.toggle('hidden', hideColorMap);
         }
 
         setApertureOverlay(overlay) {
@@ -215,9 +243,17 @@
             ], 'Colormap');
             this.invertButton = createToolbarButton('Invert', 'Invert the colormap');
 
+            // Only shown for colour-filter-array frames; a normal image never sees it.
+            this.bayerSelect = createToolbarSelect([
+                ['color', 'Bayer color'],
+                ['mono', 'Mono'],
+            ], 'Bayer rendering mode');
+            this.bayerSelect.classList.add('image-toolbar-bayer', 'hidden');
+
             controlsGroup.append(
                 this.scaleSelect,
                 this.stretchSelect,
+                this.bayerSelect,
                 this.colorSelect,
                 this.invertButton,
             );
@@ -290,6 +326,16 @@
             this.secondaryStatusEl.addEventListener('click', () => {
                 this.sexagesimal = !this.sexagesimal;
                 this._renderStatus();
+            });
+
+            this.bayerSelect.addEventListener('change', () => {
+                if (!this.imageState) {
+                    return;
+                }
+                this.bayerMode = this.bayerSelect.value;
+                this._syncBayerControls();
+                this._rebuildRaster();
+                this._render();
             });
 
             this.invertButton.addEventListener('click', () => {
@@ -469,6 +515,14 @@
             // Resolve the colormap once into a 256-entry lookup table. Calling sampleColorMap per
             // pixel allocated two short-lived arrays for each of up to 32 million pixels, which
             // froze the UI for seconds on every stretch/colormap/scale change.
+            if (this._isBayerColor()) {
+                this._rebuildBayerRaster(imageData, low, span);
+                this.offscreenCanvas.width = width;
+                this.offscreenCanvas.height = height;
+                this.offscreenContext.putImageData(imageData, 0, 0);
+                return;
+            }
+
             const lut = buildDisplayLut(this.colorMap, this.invertColorMap, this.stretchMode);
 
             for (let displayY = 0; displayY < height; displayY += 1) {
@@ -498,6 +552,146 @@
             this.offscreenCanvas.width = width;
             this.offscreenCanvas.height = height;
             this.offscreenContext.putImageData(imageData, 0, 0);
+        }
+
+        /**
+         * Demosaic the colour-filter-array frame with bilinear interpolation: each pixel keeps
+         * its own filter's value and takes the two missing channels from its neighbours.
+         *
+         * The pattern is indexed in FITS array coordinates, where row 0 is the first row stored
+         * and therefore the bottom of the displayed image.
+         */
+        _rebuildBayerRaster(imageData, low, span) {
+            const { width, height, pixels, bayer } = this.imageState;
+            const target = imageData.data;
+            const stretchMode = this.stretchMode;
+            const offsetX = bayer.xOffset || 0;
+            const offsetY = bayer.yOffset || 0;
+            const pattern = BAYER_LAYOUTS[bayer.pattern] || BAYER_LAYOUTS.RGGB;
+
+            // Channel of the pixel at FITS coordinates (x, y): 0 = red, 1 = green, 2 = blue.
+            const channelAt = (x, y) => pattern[((y + offsetY) & 1) * 2 + ((x + offsetX) & 1)];
+            const valueAt = (x, y) => {
+                const clampedX = x < 0 ? 0 : x >= width ? width - 1 : x;
+                const clampedY = y < 0 ? 0 : y >= height ? height - 1 : y;
+                return pixels[clampedY * width + clampedX];
+            };
+            // Average only the neighbours that carry a real value; near the border some of the
+            // clamped samples repeat, which is the usual edge handling for bilinear demosaic.
+            const meanOf = (values) => {
+                let total = 0;
+                let count = 0;
+                for (const value of values) {
+                    if (Number.isFinite(value)) {
+                        total += value;
+                        count += 1;
+                    }
+                }
+                return count ? total / count : Number.NaN;
+            };
+            const balance = this._bayerChannelBalance(channelAt);
+            const toByte = (value, channel) => {
+                if (!Number.isFinite(value)) {
+                    return 0;
+                }
+                const balanced = value * balance[channel].gain + balance[channel].offset;
+                let normalized = (balanced - low) / span;
+                normalized = normalized < 0 ? 0 : normalized > 1 ? 1 : normalized;
+                return Math.round(applyStretch(normalized, stretchMode) * 255);
+            };
+
+            const rgb = [0, 0, 0];
+            for (let displayY = 0; displayY < height; displayY += 1) {
+                const y = height - 1 - displayY;
+                for (let x = 0; x < width; x += 1) {
+                    const channel = channelAt(x, y);
+                    const own = pixels[y * width + x];
+
+                    if (channel === 1) {
+                        // Green site: the red and blue neighbours lie along opposite axes, and
+                        // which axis is which depends on the row's own pattern.
+                        const horizontalChannel = channelAt(x - 1, y);
+                        rgb[1] = own;
+                        const horizontal = meanOf([valueAt(x - 1, y), valueAt(x + 1, y)]);
+                        const vertical = meanOf([valueAt(x, y - 1), valueAt(x, y + 1)]);
+                        rgb[0] = horizontalChannel === 0 ? horizontal : vertical;
+                        rgb[2] = horizontalChannel === 0 ? vertical : horizontal;
+                    } else {
+                        // Red or blue site: green from the four orthogonal neighbours, the
+                        // opposite colour from the four diagonals.
+                        rgb[channel] = own;
+                        rgb[1] = meanOf([
+                            valueAt(x - 1, y), valueAt(x + 1, y), valueAt(x, y - 1), valueAt(x, y + 1),
+                        ]);
+                        rgb[channel === 0 ? 2 : 0] = meanOf([
+                            valueAt(x - 1, y - 1), valueAt(x + 1, y - 1),
+                            valueAt(x - 1, y + 1), valueAt(x + 1, y + 1),
+                        ]);
+                    }
+
+                    const targetIndex = (displayY * width + x) * 4;
+                    target[targetIndex] = toByte(rgb[0], 0);
+                    target[targetIndex + 1] = toByte(rgb[1], 1);
+                    target[targetIndex + 2] = toByte(rgb[2], 2);
+                    target[targetIndex + 3] = 255;
+                }
+            }
+        }
+
+        /**
+         * Per-channel auto-levels. Raw sensels are not colour balanced: green pixels are twice as
+         * numerous and usually the most sensitive, so an unbalanced demosaic renders everything
+         * green. Match each channel's background *and* its signal level to the average of the
+         * three, which neutralises a tint in the sky and in the subject independently -- matching
+         * medians alone does nothing for a bright subject on a dark background, because every
+         * channel's median is just the background.
+         *
+         * Computed once per frame from a bounded sample of the mosaic.
+         */
+        _bayerChannelBalance(channelAt) {
+            if (this.imageState.bayerBalance) {
+                return this.imageState.bayerBalance;
+            }
+
+            const { width, height, pixels } = this.imageState;
+            const samples = [[], [], []];
+            const step = Math.max(1, Math.floor(Math.sqrt((width * height) / 30000)));
+            // An even stride would only ever land on one phase of the 2x2 mosaic.
+            const stride = step % 2 === 0 ? step + 1 : step;
+            for (let y = 0; y < height; y += stride) {
+                for (let x = 0; x < width; x += stride) {
+                    const value = pixels[y * width + x];
+                    if (Number.isFinite(value)) {
+                        samples[channelAt(x, y)].push(value);
+                    }
+                }
+            }
+
+            const identity = [{ offset: 0, gain: 1 }, { offset: 0, gain: 1 }, { offset: 0, gain: 1 }];
+            const levels = samples.map((values) => {
+                if (values.length < 16) {
+                    return null;
+                }
+                values.sort((left, right) => left - right);
+                const background = values[Math.floor(values.length * 0.5)];
+                const signal = values[Math.floor(values.length * 0.98)];
+                return { background, span: signal - background };
+            });
+
+            if (levels.some((level) => !level || !(level.span > 0))) {
+                this.imageState.bayerBalance = identity;
+                return identity;
+            }
+
+            const targetBackground = levels.reduce((total, level) => total + level.background, 0) / 3;
+            const targetSpan = levels.reduce((total, level) => total + level.span, 0) / 3;
+            const balance = levels.map((level) => {
+                const gain = targetSpan / level.span;
+                return { gain, offset: targetBackground - level.background * gain };
+            });
+
+            this.imageState.bayerBalance = balance;
+            return balance;
         }
 
         _resizeCanvas() {
@@ -949,6 +1143,15 @@
         const styles = getComputedStyle(document.body);
         return styles.getPropertyValue('--vscode-editor-background').trim() || styles.backgroundColor || '#1e1e1e';
     }
+
+    // Channel of each cell in the repeating 2x2 mosaic, read left to right then top to bottom in
+    // FITS array order: 0 = red, 1 = green, 2 = blue.
+    const BAYER_LAYOUTS = {
+        RGGB: [0, 1, 1, 2],
+        BGGR: [2, 1, 1, 0],
+        GRBG: [1, 0, 2, 1],
+        GBRG: [1, 2, 0, 1],
+    };
 
     const COLOR_MAPS = {
         gray: [

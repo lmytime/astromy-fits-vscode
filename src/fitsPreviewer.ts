@@ -352,6 +352,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 							defaultStretch: preview.defaultStretch,
 							wcs: preview.wcs,
 							bunit: preview.bunit,
+							bayer: preview.bayer ?? null,
 							displayAxes: preview.displayAxes,
 							sliceAxes: preview.sliceAxes,
 							collapse: preview.collapse,
