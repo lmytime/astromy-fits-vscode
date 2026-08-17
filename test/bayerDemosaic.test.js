@@ -1,4 +1,5 @@
-// Tests for colour-filter-array (Bayer) rendering in media/simpleFitsImagePreview.js.
+// Tests for how media/simpleFitsImagePreview.js turns pixels into a raster: colour-filter-array
+// (Bayer) rendering, and blank-pixel handling.
 //
 // Bayer mode merges each 2x2 mosaic cell into one colour pixel, so the raster it produces is
 // half the size of the image in each direction; _render stretches it back across the image
@@ -22,6 +23,38 @@ function run() {
   testChannelBalanceNeutralisesACast(viewer);
   testControlsAppearOnlyForBayerFrames(viewer);
   testBayerFramesDefaultToMinMax(viewer);
+  testBlankPixelsAreFullyTransparent(viewer);
+}
+
+// NaN and BLANK pixels are left fully transparent so the viewport shows through, rather than
+// taking the colormap's darkest entry, where they were indistinguishable from faint real data.
+function testBlankPixelsAreFullyTransparent(viewer) {
+  const width = 4;
+  const height = 2;
+  const pixels = new Float32Array([
+    1, Number.NaN, 3, 4,
+    5, 6, Number.NaN, 8,
+  ]);
+
+  const instance = Object.create(viewer.window.SimpleFitsImagePreview.prototype);
+  instance.imageState = { width, height, pixels, scaleModes: { minmax: [0, 8] }, bayer: null };
+  instance.scaleMode = 'minmax';
+  instance.stretchMode = 'linear';
+  instance.colorMap = 'gray';
+  instance.invertColorMap = false;
+  instance.bayerMode = 'color';
+
+  let captured = null;
+  instance.offscreenCanvas = { width: 0, height: 0 };
+  instance.offscreenContext = { putImageData: (data) => { captured = data; } };
+  instance._rebuildRaster();
+
+  const alphaAt = (x, displayY) => captured.data[(displayY * width + x) * 4 + 3];
+  // FITS row 1 is the top display row, so its NaN is at display (2, 0).
+  assert.strictEqual(alphaAt(2, 0), 0, 'a blank pixel must be fully transparent');
+  assert.strictEqual(alphaAt(1, 1), 0, 'and so must the one in the other row');
+  assert.strictEqual(alphaAt(0, 0), 255, 'real data stays opaque');
+  assert.strictEqual(alphaAt(3, 1), 255);
 }
 
 // zscale is built for measuring faint structure against sky; on a demosaiced colour frame it

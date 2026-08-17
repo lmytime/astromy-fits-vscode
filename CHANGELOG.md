@@ -101,6 +101,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com).
   formatting edge cases.
 
 ### Changed
+- Restyle every control -- buttons, selects, search fields, number fields and the range slider --
+  from one set of tokens, so they share a height, radius, border and focus ring. Left native they
+  rendered at three different heights with three different corner radii and ignored the editor
+  theme. Selects draw their own chevron; number fields drop the platform spinners.
+- Replace the loading bar with a two-segment sweep animated purely with `transform`, and move it
+  out of the info row: as an in-flow element it pushed the header down whenever a request
+  started. It now overlays the top edge of the table pane and takes no part in layout.
+- Leave blank (NaN) pixels fully transparent, rather than painting a ground colour behind them.
+- Omit zero counts from the file summary: a file with no tables no longer reads "0 tables".
 - Group the cube spectrum toolbar into labelled sections over two rows -- axes, sampling, and
   visible range on top, readouts underneath -- and show the current slice inside the stepper
   rather than as a separate label. Axis selectors now show the `CTYPE` rather than the full

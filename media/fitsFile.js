@@ -387,7 +387,13 @@
             const imageCount = this.manifest.hdus.filter((hdu) => hdu.kind === 'image').length;
             const tableCount = this.manifest.hdus.filter((hdu) => hdu.kind === 'table').length;
             const readableSize = humanFileSize(this.manifest.fileSize);
-            this.titleEl.innerHTML = `<span class="title-toggle-icon" aria-hidden="true"></span><span class="title-summary">${this.manifest.hduCount} HDU${this.manifest.hduCount !== 1 ? 's' : ''}</span><span id="longtitle">, ${imageCount} image${imageCount !== 1 ? 's' : ''}, ${tableCount} table${tableCount !== 1 ? 's' : ''} <span id="filesize">${readableSize}</span></span>`;
+            // Only mention what the file actually contains: "0 tables" is noise.
+            const counts = [
+                imageCount ? `${imageCount} image${imageCount !== 1 ? 's' : ''}` : null,
+                tableCount ? `${tableCount} table${tableCount !== 1 ? 's' : ''}` : null,
+            ].filter(Boolean);
+            const detail = counts.length ? `, ${counts.join(', ')} ` : ' ';
+            this.titleEl.innerHTML = `<span class="title-toggle-icon" aria-hidden="true"></span><span class="title-summary">${this.manifest.hduCount} HDU${this.manifest.hduCount !== 1 ? 's' : ''}</span><span id="longtitle">${detail}<span id="filesize">${readableSize}</span></span>`;
             this.titleEl.setAttribute('title', 'Toggle HDU tree and header');
             this.titleEl.setAttribute('aria-expanded', String(!this.topCollapsed));
             this.titleEl.classList.toggle('top-collapsed', this.topCollapsed);
@@ -495,7 +501,6 @@
             this._renderMeta(hdu);
             this._hideAllDataPanes();
 
-            this._setDataLoading(true, 'Loading preview');
             try {
                 if (hdu.compressedImage && !hdu.compressedImage.supported) {
                     const shape = hdu.compressedImage.dimensions.length
@@ -524,10 +529,6 @@
                     error instanceof Error ? error.message : String(error),
                     () => { void this._renderData(index); }
                 );
-            } finally {
-                if (this.selectedIndex === expectedIndex) {
-                    this._setDataLoading(false);
-                }
             }
         }
 
@@ -928,6 +929,11 @@
 
             this.tablePane.innerHTML = '';
             this.tablePane.appendChild(wrapper);
+            // Redrawing the pane detaches the overlay, so put it back rather than leaving a
+            // live reference to a node that is no longer in the document.
+            if (this.loadingBar) {
+                this.tablePane.appendChild(this.loadingBar);
+            }
             if (shouldRestoreFilterFocus) {
                 filterInput.focus();
                 const selectionStart = typeof filterSelectionStart === 'number' ? filterSelectionStart : filterInput.value.length;
@@ -1723,20 +1729,23 @@
             this.tablePane.classList.add('hidden');
         }
 
-        /** Progress bar shown while a table page or an image is being read. */
+        /**
+         * Progress bar shown while a table page is being read. It lives inside the table pane
+         * and is absolutely positioned, so it overlays the top edge without taking part in
+         * layout -- as a flex child of the info row it pushed that row down and made the header
+         * jump every time a request started.
+         */
         _setDataLoading(active, message) {
             if (!this.loadingBar) {
                 this.loadingBar = document.createElement('div');
                 this.loadingBar.className = 'loading-bar hidden';
-                // A child of the info row rather than a sibling: .data-meta wraps, and a
-                // full-width child drops onto its own line beneath it. Relying on parentNode
-                // would leave the bar unattached wherever the row has not been mounted yet.
-                this.bottomMeta.appendChild(this.loadingBar);
+                this.loadingBar.setAttribute('role', 'progressbar');
+                this.tablePane.appendChild(this.loadingBar);
             }
             this.loadingBar.classList.toggle('hidden', !active);
+            this.loadingBar.setAttribute('aria-hidden', String(!active));
             if (active && message) {
                 this.loadingBar.setAttribute('aria-label', message);
-                this.loadingBar.setAttribute('role', 'progressbar');
             }
         }
 

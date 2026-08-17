@@ -745,15 +745,14 @@
             if ('msImageSmoothingEnabled' in this.context) {
                 this.context.msImageSmoothingEnabled = false;
             }
-            // Fill the image footprint first: blank pixels are transparent, so this is what
-            // shows through, and it must differ from both the colormap and the viewport.
-            const left = Math.round(this.offsetX);
-            const top = Math.round(this.offsetY);
-            const drawWidth = Math.round(this.imageState.width * this.zoom);
-            const drawHeight = Math.round(this.imageState.height * this.zoom);
-            this.context.fillStyle = BLANK_PIXEL_COLOR;
-            this.context.fillRect(left, top, drawWidth, drawHeight);
-            this.context.drawImage(this.offscreenCanvas, left, top, drawWidth, drawHeight);
+            // Blank pixels are left fully transparent, so the viewport shows through them.
+            this.context.drawImage(
+                this.offscreenCanvas,
+                Math.round(this.offsetX),
+                Math.round(this.offsetY),
+                Math.round(this.imageState.width * this.zoom),
+                Math.round(this.imageState.height * this.zoom),
+            );
             this._drawApertureOverlay();
             this.context.restore();
         }
@@ -1200,10 +1199,6 @@
         const styles = getComputedStyle(document.body);
         return styles.getPropertyValue('--vscode-editor-background').trim() || styles.backgroundColor || '#1e1e1e';
     }
-
-    // Shown through blank (NaN or BLANK) pixels. Deliberately a desaturated blue-grey: it sits
-    // outside every colormap here, so it cannot be mistaken for data at either end of the scale.
-    const BLANK_PIXEL_COLOR = 'rgb(52, 58, 70)';
 
     // Channel of each cell in the repeating 2x2 mosaic, read left to right then top to bottom in
     // FITS array order: 0 = red, 1 = green, 2 = blue.

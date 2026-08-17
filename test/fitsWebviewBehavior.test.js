@@ -33,6 +33,27 @@ async function run() {
   await testMetaRowOmitsBitpix();
   await testCubeToolbarIsGrouped();
   await testLoadingBarAppearsWhileDataLoads();
+  await testHeaderOmitsEmptyCounts();
+}
+
+// "0 tables" is noise; the summary should only mention what the file actually holds.
+async function testHeaderOmitsEmptyCounts() {
+  const imagesOnly = createHarness();
+  await imagesOnly.init({ hdus: [imageHdu(0, true), imageHdu(1, true)] });
+  let title = imagesOnly.nodes.title.innerHTML;
+  assert(title.includes('2 images'), `expected the image count; got: ${title}`);
+  assert(!title.includes('table'), `no table count should appear; got: ${title}`);
+
+  const tablesOnly = createHarness();
+  await tablesOnly.init({ hdus: [tableHdu(0)] });
+  title = tablesOnly.nodes.title.innerHTML;
+  assert(title.includes('1 table'), `expected the table count; got: ${title}`);
+  assert(!title.includes('image'), `no image count should appear; got: ${title}`);
+
+  const mixed = createHarness();
+  await mixed.init({ hdus: [imageHdu(0, true), tableHdu(1)] });
+  title = mixed.nodes.title.innerHTML;
+  assert(title.includes('1 image') && title.includes('1 table'), `expected both; got: ${title}`);
 }
 
 // An Excel-style row number, taken from the file rather than the page, so it still identifies
@@ -95,12 +116,20 @@ async function testLoadingBarAppearsWhileDataLoads() {
   const harness = createHarness();
   await harness.init({ hdus: [tableHdu(0)] });
 
-  const findBar = () => harness.nodes.bottomMeta.querySelectorAll('div')
+  // The bar lives in the table pane and is absolutely positioned: in the info row it pushed
+  // the header down every time a request started.
+  const findBar = () => harness.nodes.tablePane.querySelectorAll('div')
     .find((node) => node.classList.contains('loading-bar'));
+  assert.strictEqual(
+    harness.nodes.bottomMeta.querySelectorAll('div')
+      .filter((node) => node.classList.contains('loading-bar')).length,
+    0,
+    'the info row must not contain the loading bar'
+  );
 
   // A completed load leaves the bar in place but hidden.
   const bar = findBar();
-  assert(bar, 'a loading bar should be inserted into the info row');
+  assert(bar, 'a loading bar should be mounted in the table pane');
   assert(bar.classList.contains('hidden'), 'it must be hidden once loading finishes');
 
   // While a read is in flight it is visible and announced.

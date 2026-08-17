@@ -297,41 +297,85 @@ footer a {
     align-self: flex-start;
 }
 
-/* Full-width child of the wrapping .data-meta row, so it sits on its own line beneath it. */
-.data-meta > .loading-bar {
-    flex: 0 0 100%;
-    margin-top: 2px;
+/*
+ * Indeterminate loading bar.
+ *
+ * Two segments sweeping at different rates read as "working" without implying a percentage.
+ * Only `transform` is animated -- it is compositor-driven, so the sweep stays smooth while the
+ * extension host is busy decoding a tile or a table page, which is exactly when a bar animated
+ * with `width` or `left` would stutter. The bar is absolutely positioned so it never takes part
+ * in layout: as an in-flow element it pushed the info row down and made the header jump each
+ * time a request started.
+ */
+.loading-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 6;
+    background-color: var(--vscode-editorWidget-border);
 }
 
-/* Indeterminate progress bar shown while a preview is being read. */
-.loading-bar {
-    position: relative;
-    height: 3px;
-    flex: 0 0 auto;
-    overflow: hidden;
-    background-color: var(--vscode-progressBar-background, var(--vscode-editorWidget-border));
-    opacity: 0.25;
+.loading-bar::before,
+.loading-bar::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    transform-origin: left center;
+    will-change: transform;
+    background: linear-gradient(
+        90deg,
+        transparent 0%,
+        var(--vscode-progressBar-background, var(--vscode-focusBorder)) 35%,
+        var(--vscode-progressBar-background, var(--vscode-focusBorder)) 65%,
+        transparent 100%
+    );
 }
 
 .loading-bar::before {
-    content: '';
-    position: absolute;
-    inset: 0 auto 0 0;
-    width: 35%;
-    background-color: var(--vscode-progressBar-background, var(--vscode-focusBorder));
-    animation: loading-bar-sweep 1.1s ease-in-out infinite;
+    animation: loading-bar-sweep 2s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.loading-bar::after {
+    /*
+     * The same sweep, started half a cycle early via a negative delay so it is already in
+     * flight on the first frame. Each segment is on the track for roughly 85% of a cycle, so a
+     * half-cycle offset means one is always visible -- an earlier version used two different
+     * animations and left a 950ms gap where the bar showed nothing and read as stalled.
+     */
+    animation: loading-bar-sweep 2s cubic-bezier(0.45, 0.05, 0.55, 0.95) -1s infinite;
+    opacity: 0.5;
 }
 
 @keyframes loading-bar-sweep {
-    0% { transform: translateX(-100%); }
-    100% { transform: translateX(385%); }
+    0% { transform: translateX(-60%) scaleX(0.6); }
+    50% { transform: translateX(50%) scaleX(0.85); }
+    100% { transform: translateX(160%) scaleX(0.6); }
+}
+
+/* Larger, centred variant used inside the image loading overlay. */
+.image-loading .loading-bar {
+    position: relative;
+    width: min(240px, 60%);
+    height: 3px;
+    border-radius: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .loading-bar::before {
+    .loading-bar::before,
+    .loading-bar::after {
         animation: none;
-        width: 100%;
-        opacity: 0.6;
+    }
+    .loading-bar::before {
+        transform: none;
+        opacity: 0.7;
+    }
+    .loading-bar::after {
+        display: none;
     }
 }
 
@@ -373,17 +417,6 @@ footer a {
 .search-input {
     flex: 1;
     min-width: 180px;
-    padding: 4px 8px;
-    border-radius: 4px;
-    border: 1px solid var(--vscode-editorWidget-border);
-    background-color: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-}
-
-.search-input:focus,
-.scale-select:focus,
-.image-toolbar-select:focus {
-    outline: 1px solid var(--vscode-focusBorder);
 }
 
 .placeholder {
@@ -460,41 +493,183 @@ footer a {
     flex-wrap: wrap;
 }
 
+/*
+ * Controls.
+ *
+ * Everything below opts out of the platform widget with `appearance: none` and is rebuilt from
+ * the same handful of tokens, so a select, a button and a number field share one height, one
+ * radius, one border and one focus ring. Left native, they render three different heights and
+ * three different corner radii on macOS alone, and none of them follow the editor theme.
+ */
+.image-toolbar-button,
+.action-button,
+.image-toolbar-select,
+.scale-select,
+input.search-input,
+input.cube-number-input,
+input.cube-range-input {
+    -webkit-appearance: none;
+    appearance: none;
+    box-sizing: border-box;
+    min-height: 26px;
+    border-radius: 5px;
+    border: 1px solid var(--vscode-editorWidget-border);
+    background-color: var(--vscode-editorWidget-background);
+    color: var(--vscode-editor-foreground);
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.2;
+    /* Colour only: transitioning geometry would make the toolbar shuffle on hover. */
+    transition: background-color 90ms ease, border-color 90ms ease;
+}
+
 .image-toolbar-button,
 .action-button {
     width: auto !important;
     display: inline-flex !important;
     align-items: center;
     justify-content: center;
-    min-height: 28px;
-    border-radius: 4px;
-    border: 1px solid var(--vscode-editorWidget-border);
-    background: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-    padding: 4px 10px;
-    line-height: 1.2;
+    padding: 3px 10px;
+    cursor: pointer;
+    user-select: none;
+    font-weight: 500;
 }
 
-.image-toolbar-button.is-active {
-    background: var(--vscode-button-background);
+.image-toolbar-button:hover:not(:disabled),
+.action-button:hover:not(:disabled) {
+    background-color: var(--vscode-list-hoverBackground);
+    border-color: var(--vscode-focusBorder);
+}
+
+.image-toolbar-button:active:not(:disabled),
+.action-button:active:not(:disabled) {
+    /* A hairline nudge instead of a transform, so neighbours never reflow. */
+    background-color: var(--vscode-list-activeSelectionBackground);
+    color: var(--vscode-list-activeSelectionForeground);
+}
+
+.image-toolbar-button.is-active,
+.action-button.is-active {
+    background-color: var(--vscode-button-background);
     color: var(--vscode-button-foreground);
     border-color: var(--vscode-button-background);
 }
 
-.image-toolbar-select {
+.image-toolbar-select,
+.scale-select {
     width: auto !important;
     display: inline-block !important;
-    min-height: 28px;
-    border-radius: 4px;
-    border: 1px solid var(--vscode-editorWidget-border);
-    background: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-    padding: 4px 8px;
+    cursor: pointer;
+    /* Room on the right for the chevron drawn below. */
+    padding: 3px 24px 3px 8px;
+    background-image:
+        linear-gradient(45deg, transparent 50%, currentColor 50%),
+        linear-gradient(135deg, currentColor 50%, transparent 50%);
+    background-position:
+        right 11px top calc(50% - 1px),
+        right 7px top calc(50% - 1px);
+    background-size: 4px 4px, 4px 4px;
+    background-repeat: no-repeat;
 }
 
-.image-toolbar-button:hover,
-.action-button:hover {
-    background: var(--vscode-list-hoverBackground);
+.image-toolbar-select:hover,
+.scale-select:hover {
+    border-color: var(--vscode-focusBorder);
+}
+
+input.search-input,
+input.cube-number-input {
+    /* `width: auto` undoes the base stylesheet's `width: 100%` for in-toolbar fields. */
+    width: auto;
+    padding: 3px 8px;
+}
+
+.search-input::placeholder {
+    color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+}
+
+/* The platform spinners are a different size and colour in every browser build. */
+.cube-number-input::-webkit-outer-spin-button,
+.cube-number-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+input.cube-number-input {
+    -moz-appearance: textfield;
+}
+
+/* Search fields draw their own clear button; ours would sit on top of the border radius. */
+.search-input::-webkit-search-decoration,
+.search-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+}
+
+.image-toolbar-button:focus-visible,
+.action-button:focus-visible,
+.image-toolbar-select:focus-visible,
+.scale-select:focus-visible,
+input.search-input:focus-visible,
+input.cube-number-input:focus-visible,
+input.cube-range-input:focus-visible,
+input.search-input:focus,
+input.cube-number-input:focus,
+.image-toolbar-select:focus,
+.scale-select:focus {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: -1px;
+    border-color: var(--vscode-focusBorder);
+}
+
+.image-toolbar-button:disabled,
+.action-button:disabled,
+.image-toolbar-select:disabled,
+input.cube-number-input:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+/* Range slider: a flat track with a round thumb, rather than three platform designs. */
+input.cube-range-input {
+    min-height: 0;
+    height: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background-color: var(--vscode-editorWidget-border);
+    cursor: pointer;
+}
+
+.cube-range-input::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 0;
+    background-color: var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    cursor: grab;
+}
+
+.cube-range-input::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 0;
+    background-color: var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    cursor: grab;
+}
+
+.cube-range-input::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background-color: var(--vscode-editorWidget-border);
+}
+
+.image-toolbar-select option,
+.scale-select option {
+    /* The popup is drawn by the platform; at least keep it on-theme. */
+    background-color: var(--vscode-editorWidget-background);
+    color: var(--vscode-editor-foreground);
 }
 
 .image-toolbar-label {
@@ -528,16 +703,6 @@ footer a {
 
 .cube-number-input {
     width: 64px !important;
-    min-height: 28px;
-    border-radius: 4px;
-    border: 1px solid var(--vscode-editorWidget-border);
-    background: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-    padding: 3px 6px;
-}
-
-.cube-number-input:focus {
-    outline: 1px solid var(--vscode-focusBorder);
 }
 
 .cube-spectrum-panel {
@@ -735,6 +900,7 @@ footer a {
 }
 
 .table-pane {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
