@@ -535,15 +535,20 @@
                 for (let x = 0; x < width; x += 1) {
                     const targetIndex = (targetRow + x) * 4;
                     const value = pixels[sourceRow + x];
-                    let level = 0;
-                    if (Number.isFinite(value)) {
-                        const normalized = (value - low) / span;
-                        level = normalized <= 0
-                            ? 0
-                            : normalized >= 1
-                                ? LUT_LAST
-                                : (normalized * LUT_LAST) | 0;
+                    if (!Number.isFinite(value)) {
+                        // Blank pixels are left transparent so the viewport shows through. They
+                        // used to render as the colormap's darkest entry, indistinguishable from
+                        // the faintest real signal -- and roughly half of a typical ALMA cube
+                        // plane is blank.
+                        target[targetIndex + 3] = 0;
+                        continue;
                     }
+                    const normalized = (value - low) / span;
+                    const level = normalized <= 0
+                        ? 0
+                        : normalized >= 1
+                            ? LUT_LAST
+                            : (normalized * LUT_LAST) | 0;
                     const lutIndex = level * 3;
                     target[targetIndex] = lut[lutIndex];
                     target[targetIndex + 1] = lut[lutIndex + 1];
@@ -622,6 +627,10 @@
                     }
 
                     const targetIndex = (targetRow + blockX) * 4;
+                    if (!counts[0] && !counts[1] && !counts[2]) {
+                        target[targetIndex + 3] = 0;
+                        continue;
+                    }
                     target[targetIndex] = toByte(totals[0], counts[0], 0);
                     target[targetIndex + 1] = toByte(totals[1], counts[1], 1);
                     target[targetIndex + 2] = toByte(totals[2], counts[2], 2);
@@ -724,13 +733,15 @@
             if ('msImageSmoothingEnabled' in this.context) {
                 this.context.msImageSmoothingEnabled = false;
             }
-            this.context.drawImage(
-                this.offscreenCanvas,
-                Math.round(this.offsetX),
-                Math.round(this.offsetY),
-                Math.round(this.imageState.width * this.zoom),
-                Math.round(this.imageState.height * this.zoom),
-            );
+            // Fill the image footprint first: blank pixels are transparent, so this is what
+            // shows through, and it must differ from both the colormap and the viewport.
+            const left = Math.round(this.offsetX);
+            const top = Math.round(this.offsetY);
+            const drawWidth = Math.round(this.imageState.width * this.zoom);
+            const drawHeight = Math.round(this.imageState.height * this.zoom);
+            this.context.fillStyle = BLANK_PIXEL_COLOR;
+            this.context.fillRect(left, top, drawWidth, drawHeight);
+            this.context.drawImage(this.offscreenCanvas, left, top, drawWidth, drawHeight);
             this._drawApertureOverlay();
             this.context.restore();
         }
@@ -1137,6 +1148,10 @@
         const styles = getComputedStyle(document.body);
         return styles.getPropertyValue('--vscode-editor-background').trim() || styles.backgroundColor || '#1e1e1e';
     }
+
+    // Shown through blank (NaN or BLANK) pixels. Deliberately a desaturated blue-grey: it sits
+    // outside every colormap here, so it cannot be mistaken for data at either end of the scale.
+    const BLANK_PIXEL_COLOR = 'rgb(52, 58, 70)';
 
     // Channel of each cell in the repeating 2x2 mosaic, read left to right then top to bottom in
     // FITS array order: 0 = red, 1 = green, 2 = blue.
