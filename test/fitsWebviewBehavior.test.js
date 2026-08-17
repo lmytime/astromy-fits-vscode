@@ -34,6 +34,82 @@ async function run() {
   await testCubeToolbarIsGrouped();
   await testLoadingBarAppearsWhileDataLoads();
   await testHeaderOmitsEmptyCounts();
+  await testSelectsAreThemedListboxes();
+}
+
+// A native <select> has its option list drawn by the platform, so the open menu can never match
+// the editor. These are ordinary elements that keep the select API the app relies on.
+async function testSelectsAreThemedListboxes() {
+  const harness = createHarness();
+  await harness.init({ hdus: [fourDCubeHdu(0)] });
+
+  const select = harness.nodes.imagePane.querySelectorAll('.cube-axis-select')[0];
+  assert(select, 'expected an axis selector');
+  assert.notStrictEqual(select.tagName, 'SELECT', 'the platform widget must not be used');
+  assert.strictEqual(select.attributes.role, 'combobox');
+  assert.strictEqual(select.attributes['aria-haspopup'], 'listbox');
+  assert.strictEqual(select.attributes['aria-expanded'], 'false');
+  assert.strictEqual(select.attributes.tabindex, '0', 'it must stay keyboard reachable');
+
+  // Each control opens on its own current value, not simply the first option: the Y selector
+  // starts on axis 1.
+  const ySelect = harness.nodes.imagePane.querySelectorAll('.cube-axis-select')[1];
+  assert.strictEqual(ySelect.value, '1');
+  assert.strictEqual(
+    ySelect.querySelectorAll('span').find((n) => n.classList.contains('app-select-label')).textContent,
+    'DEC--SIN (16)'
+  );
+
+  // Opening mounts its own menu on the body, outside the panes that clip overflow.
+  assert.strictEqual(
+    harness.body.querySelectorAll('div').filter((n) => n.classList.contains('app-select-menu')).length,
+    0,
+    'no menu should be mounted before one is opened'
+  );
+  select.listeners.keydown({ key: 'ArrowDown', preventDefault() {} });
+  assert.strictEqual(select.attributes['aria-expanded'], 'true');
+
+  const menus = harness.body.querySelectorAll('div')
+    .filter((node) => node.classList.contains('app-select-menu'));
+  assert.strictEqual(menus.length, 1, 'the menu should be mounted outside the clipped panes');
+  const options = menus[0].querySelectorAll('div')
+    .filter((node) => node.classList.contains('app-select-option'));
+  assert(options.length >= 2, `expected an option per axis, saw ${options.length}`);
+  assert.strictEqual(options.filter((o) => o.classList.contains('is-selected')).length, 1);
+
+  // Closing takes it back out, so rebuilding the toolbar cannot leave menus behind.
+  select.listeners.keydown({ key: 'Escape', preventDefault() {} });
+  assert.strictEqual(select.attributes['aria-expanded'], 'false');
+  assert.strictEqual(
+    harness.body.querySelectorAll('div').filter((n) => n.classList.contains('app-select-menu')).length,
+    0
+  );
+
+  // Choosing an option drives the app, the same as picking one in a native select would.
+  select.listeners.keydown({ key: 'ArrowDown', preventDefault() {} });
+  const openMenu = harness.body.querySelectorAll('div')
+    .find((node) => node.classList.contains('app-select-menu'));
+  const menuOptions = openMenu.querySelectorAll('div')
+    .filter((node) => node.classList.contains('app-select-option'));
+  const before = harness.requests.filter((request) => request.method === 'getImagePreview').length;
+
+  menuOptions[2].listeners.click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const imageRequests = harness.requests.filter((request) => request.method === 'getImagePreview');
+  assert(imageRequests.length > before, 'picking an option should re-request the slice');
+  assert.strictEqual(imageRequests[imageRequests.length - 1].args.xAxis, 2);
+  assert.strictEqual(select.value, '2');
+
+  // The select API the rest of the app uses still holds: assigning `value` moves the selection
+  // and repaints the label, without firing change (as with a native select).
+  select.value = '0';
+  assert.strictEqual(select.value, '0');
+  assert.strictEqual(
+    select.querySelectorAll('span').find((n) => n.classList.contains('app-select-label')).textContent,
+    'RA---SIN (16)',
+    'setting value should update the visible label'
+  );
 }
 
 // "0 tables" is noise; the summary should only mention what the file actually holds.
@@ -444,7 +520,12 @@ async function testTableSummaryAndPageSizeSwapPositions() {
   const controls = harness.nodes.tablePane.querySelectorAll('.table-controls')[0];
   assert(controls, 'Expected table controls to render');
   assert.strictEqual(controls.children[1].className, 'table-summary');
-  assert.strictEqual(controls.children[4].tagName, 'SELECT');
+  // Identified by class rather than tag: the page-size control is a themed listbox now, because
+  // a native select's option list is drawn by the platform and cannot be styled.
+  assert(
+    controls.children[4].classList.contains('scale-select'),
+    `expected the page-size control after the pager, got ${controls.children[4].className}`
+  );
 }
 
 async function testTableHeaderClickRequestsSort() {
@@ -724,6 +805,12 @@ function createHarness(options = {}) {
   };
   context.global = context;
   vm.createContext(context);
+  // controls.js defines the shared listbox and must run first, as it does in the webview.
+  vm.runInContext(
+    readFileSync(path.join(__dirname, '..', 'media', 'controls.js'), 'utf8'),
+    context,
+    { filename: 'controls.js' }
+  );
   const source = readFileSync(path.join(__dirname, '..', 'media', 'fitsFile.js'), 'utf8');
   vm.runInContext(source, context, { filename: 'fitsFile.js' });
 
@@ -731,6 +818,8 @@ function createHarness(options = {}) {
     nodes,
     requests,
     // Direct access to the webview's RPC client, for timeout behaviour that has no UI trigger.
+    // The select menus mount on document.body, outside the panes that clip overflow.
+    get body() { return context.document.body; },
     rpcRequest: (method, args, requestOptions) =>
       context.window.__fitsRpc.request(method, args, requestOptions),
     get editor() { return context.window.__fitsEditor; },
@@ -981,9 +1070,25 @@ class TestElement {
   }
 
   appendChild(child) {
+    // Re-appending an existing child moves it, as the DOM does; without this a node mounted
+    // twice would appear twice.
+    this.removeChild(child);
     child.parentNode = this;
     this.children.push(child);
     return child;
+  }
+
+  removeChild(child) {
+    const index = this.children.indexOf(child);
+    if (index >= 0) {
+      this.children.splice(index, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  remove() {
+    this.parentNode?.removeChild(this);
   }
 
   insertBefore(child, reference) {

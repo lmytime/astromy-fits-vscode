@@ -859,19 +859,12 @@
     }
 
     function createToolbarSelect(options, accessibleName) {
-        const select = document.createElement('select');
-        select.className = 'image-toolbar-select';
-        if (accessibleName) {
-            select.setAttribute('aria-label', accessibleName);
-            select.title = accessibleName;
-        }
-        options.forEach(([value, label]) => {
-            const option = document.createElement('option');
-            option.value = value;
-            option.textContent = label;
-            select.appendChild(option);
+        // A themed listbox rather than a native select: the platform draws a native select's
+        // option list itself, so it never matches the editor.
+        return window.createFitsSelect(options, {
+            className: 'image-toolbar-select',
+            ariaLabel: accessibleName,
         });
-        return select;
     }
 
     function createToolbarLabel(labelText, control) {

@@ -267,6 +267,12 @@ function loadCoordinateHelpers() {
   };
   context.global = context;
   vm.createContext(context);
+  // controls.js defines the shared listbox the toolbar builds on, and runs first in the webview.
+  vm.runInContext(
+    readFileSync(path.join(__dirname, '..', 'media', 'controls.js'), 'utf8'),
+    context,
+    { filename: 'controls.js' }
+  );
   vm.runInContext(
     readFileSync(path.join(__dirname, '..', 'media', 'simpleFitsImagePreview.js'), 'utf8'),
     context,

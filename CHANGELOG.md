@@ -101,6 +101,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com).
   formatting edge cases.
 
 ### Changed
+- Replace the dropdowns with a themed listbox (`media/controls.js`). A native `<select>` has its
+  option list drawn by the operating system, so the open menu arrived in the platform's font and
+  colours no matter how the closed control was styled. The replacement keeps the `value`,
+  `disabled` and `change` API the app used, is operable by mouse and keyboard (arrows, Home/End,
+  Enter, Escape, type-through Tab), and mounts its menu outside the panes that clip overflow.
 - Restyle every control -- buttons, selects, search fields, number fields and the range slider --
   from one set of tokens, so they share a height, radius, border and focus ring. Left native they
   rendered at three different heights with three different corner radii and ignored the editor

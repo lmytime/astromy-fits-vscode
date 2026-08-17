@@ -518,6 +518,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 		const nonce = getNonce();
 		const extensionUri = this.context.extensionUri;
 
+		const controlsScriptUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'controls.js'));
 		const fitsScriptUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'fitsFile.js'));
 		const imagePreviewScriptUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'simpleFitsImagePreview.js'));
 		const styleResetUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'reset.css'));
@@ -568,6 +569,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 
 							<footer>MyFits @ AstroMy Project | Designed by&nbsp;<a href="https://lmytime.com">Mingyu Li</a></footer>
 						</div>
+				<script nonce="${nonce}" src="${controlsScriptUri}"></script>
 				<script nonce="${nonce}" src="${imagePreviewScriptUri}"></script>
 				<script nonce="${nonce}" src="${fitsScriptUri}"></script>
 			</body>

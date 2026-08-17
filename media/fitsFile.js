@@ -748,17 +748,14 @@
                 }, 150);
             });
 
-            const pageSizeSelect = document.createElement('select');
-            pageSizeSelect.className = 'scale-select';
-            this.config.tablePageSizes.forEach((pageSize) => {
-                const option = document.createElement('option');
-                option.value = String(pageSize);
-                option.textContent = `${pageSize} rows`;
-                if (pageSize === state.pageSize) {
-                    option.selected = true;
+            const pageSizeSelect = window.createFitsSelect(
+                this.config.tablePageSizes.map((pageSize) => [String(pageSize), `${pageSize} rows`]),
+                {
+                    className: 'scale-select',
+                    ariaLabel: 'Rows per page',
+                    value: String(state.pageSize),
                 }
-                pageSizeSelect.appendChild(option);
-            });
+            );
             pageSizeSelect.addEventListener('change', async () => {
                 state.pageSize = Number(pageSizeSelect.value);
                 state.page = 0;
@@ -1959,16 +1956,14 @@
     }
 
     function createAxisSelect(axes, selectedIndex) {
-        const select = document.createElement('select');
-        select.className = 'image-toolbar-select cube-axis-select';
-        axes.forEach((axis) => {
-            const option = document.createElement('option');
-            option.value = String(axis.index);
-            option.textContent = axisDisplayName(axis);
-            option.selected = axis.index === selectedIndex;
-            select.appendChild(option);
-        });
-        return select;
+        return window.createFitsSelect(
+            axes.map((axis) => [String(axis.index), axisDisplayName(axis)]),
+            {
+                className: 'image-toolbar-select cube-axis-select',
+                ariaLabel: 'Display axis',
+                value: String(selectedIndex),
+            }
+        );
     }
 
     function createToolbarGroup(className, children) {

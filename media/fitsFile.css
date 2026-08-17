@@ -558,23 +558,117 @@ input.cube-range-input {
 .image-toolbar-select,
 .scale-select {
     width: auto !important;
-    display: inline-block !important;
+    display: inline-flex !important;
+    align-items: center;
+    gap: 8px;
     cursor: pointer;
-    /* Room on the right for the chevron drawn below. */
-    padding: 3px 24px 3px 8px;
-    background-image:
-        linear-gradient(45deg, transparent 50%, currentColor 50%),
-        linear-gradient(135deg, currentColor 50%, transparent 50%);
-    background-position:
-        right 11px top calc(50% - 1px),
-        right 7px top calc(50% - 1px);
-    background-size: 4px 4px, 4px 4px;
-    background-repeat: no-repeat;
+    padding: 3px 8px;
+    user-select: none;
+    white-space: nowrap;
 }
 
 .image-toolbar-select:hover,
 .scale-select:hover {
     border-color: var(--vscode-focusBorder);
+}
+
+/*
+ * Listbox replacing the native select. The platform draws a native select's option list itself,
+ * so the open menu arrives in the system font and colours no matter what the closed control
+ * looks like; these are ordinary elements, so the menu matches the editor.
+ */
+.app-select {
+    position: relative;
+}
+
+.app-select-label {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.app-select-chevron {
+    flex: 0 0 auto;
+    width: 0;
+    height: 0;
+    margin-left: auto;
+    border-left: 3.5px solid transparent;
+    border-right: 3.5px solid transparent;
+    border-top: 4px solid currentColor;
+    opacity: 0.75;
+    transition: transform 120ms ease;
+}
+
+.app-select.is-open .app-select-chevron {
+    transform: rotate(180deg);
+}
+
+.app-select.is-open {
+    border-color: var(--vscode-focusBorder);
+}
+
+.app-select.is-disabled {
+    opacity: 0.4;
+    pointer-events: none;
+}
+
+/*
+ * Fixed rather than absolute: the toolbars sit inside panes that clip their overflow, so a menu
+ * positioned within the control would be cut off. Placement is computed against the viewport
+ * when the menu opens, and any scroll or resize dismisses it.
+ */
+.app-select-menu {
+    position: fixed;
+    z-index: 40;
+    min-width: 120px;
+    max-height: 260px;
+    overflow-y: auto;
+    padding: 4px;
+    border-radius: 6px;
+    border: 1px solid var(--vscode-editorWidget-border);
+    background-color: var(--vscode-editorWidget-background);
+    color: var(--vscode-editor-foreground);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+    font-size: 12px;
+}
+
+.app-select-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px 5px 22px;
+    border-radius: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+    position: relative;
+}
+
+.app-select-option.is-active {
+    background-color: var(--vscode-list-hoverBackground);
+}
+
+.app-select-option.is-selected {
+    color: var(--vscode-editor-foreground);
+    font-weight: 600;
+}
+
+/* A tick in the gutter, so the current choice is readable without relying on weight alone. */
+.app-select-option.is-selected::before {
+    content: '';
+    position: absolute;
+    left: 8px;
+    top: 50%;
+    width: 4px;
+    height: 8px;
+    margin-top: -5px;
+    border-right: 1.5px solid var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    border-bottom: 1.5px solid var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    transform: rotate(40deg);
+}
+
+.app-select-option.is-active.is-selected {
+    background-color: var(--vscode-list-activeSelectionBackground);
+    color: var(--vscode-list-activeSelectionForeground);
 }
 
 input.search-input,
@@ -665,12 +759,7 @@ input.cube-range-input {
     background-color: var(--vscode-editorWidget-border);
 }
 
-.image-toolbar-select option,
-.scale-select option {
-    /* The popup is drawn by the platform; at least keep it on-theme. */
-    background-color: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-}
+
 
 .image-toolbar-label {
     display: inline-flex;

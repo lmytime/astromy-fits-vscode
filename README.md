@@ -36,6 +36,8 @@ straight from disk -- only whole-table filtering and sorting need the table in m
 - Inspect all HDUs in a file, including primary HDUs, image extensions, binary tables, and ASCII tables.
 - Search FITS header cards quickly, with a match counter and a `Copy` button for the visible cards.
 - Sort, filter and page through tables, and export the current view to CSV.
+- Operate the dropdowns from the keyboard: arrows to move, `Home`/`End` to jump, `Enter` to
+  choose, `Escape` to dismiss.
 - Navigate the HDU tree from the keyboard; the image viewer supports arrow-key panning and
   `+`/`-`/`F`/`1` zoom.
 - Open multi-extension files on the first HDU that actually holds previewable data.
