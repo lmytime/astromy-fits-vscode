@@ -72,6 +72,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com).
   ~1.5 s, with at most a 1/255 per-channel difference from the previous output.
 
 ### Added
+- Decode tile-compressed images (`ZIMAGE = T`) so they preview as the images they are, rather
+  than as the tile tables they are stored as. RICE_1, GZIP_1, GZIP_2, PLIO_1 and uncompressed
+  tiles are supported, with per-tile dequantization; HCOMPRESS_1 reports that it cannot be
+  decoded. Verified against astropy across every readable compressed HDU in `exampleFiles/`.
+- Render Bayer colour-filter-array frames (`BAYERPAT`) in colour, merging each 2x2 mosaic cell
+  into one pixel. The mode control appears only for mosaic frames, offers colour or mono, and
+  hides the colormap controls while colour is active.
+- Export a table to CSV, following the active filter and sort, via the standard save dialog.
+- Preview images larger than the pixel budget by decimating them instead of refusing, and page
+  tables larger than the memory budget straight from disk.
+- Apply SIP distortion (`A_p_q`/`B_p_q`) to the coordinate readout.
+- Make the HDU tree, panel toggle and image viewer keyboard-operable.
 - Detect tile-compressed images (`ZIMAGE = T`). The HDU tree now shows the real image shape and
   compression algorithm, and the data pane explains that decompression is not supported yet,
   instead of presenting the tile table as an unrelated binary table.

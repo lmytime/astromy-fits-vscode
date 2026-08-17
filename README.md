@@ -21,9 +21,13 @@ MyFits registers a custom editor for common FITS-related extensions, including:
 - `.pi`, `.pha`, `.evt`, `.img`, `.lc`
 - `.dph`, `.hk`, `.mkf`, `.cat`
 
-Tile-compressed images (`ZIMAGE = T`, e.g. `RICE_1`/`GZIP_2`) are recognised: the HDU tree shows the
-real image shape and the compression algorithm. Decompression itself is not implemented yet, so
-those HDUs show an explanatory message rather than a preview.
+Tile-compressed images (`ZIMAGE = T`) are decoded and previewed like any other image: `RICE_1`,
+`GZIP_1`, `GZIP_2`, `PLIO_1` and uncompressed tiles are supported. `HCOMPRESS_1` is not decoded
+yet and says so rather than showing a blank preview.
+
+Large files are not refused. Headers open instantly at any size, images past the preview budget
+are shown decimated (the status bar says so), and tables past the memory budget are paged
+straight from disk -- only whole-table filtering and sorting need the table in memory.
 
 ## Features
 
@@ -31,6 +35,9 @@ those HDUs show an explanatory message rather than a preview.
 
 - Inspect all HDUs in a file, including primary HDUs, image extensions, binary tables, and ASCII tables.
 - Search FITS header cards quickly, with a match counter and a `Copy` button for the visible cards.
+- Sort, filter and page through tables, and export the current view to CSV.
+- Navigate the HDU tree from the keyboard; the image viewer supports arrow-key panning and
+  `+`/`-`/`F`/`1` zoom.
 - Open multi-extension files on the first HDU that actually holds previewable data.
 - Resize or collapse the HDU tree/header area.
 - Automatically collapse the HDU tree/header area when the file has only one HDU with data, while keeping the top header clickable for reopening.
@@ -40,6 +47,8 @@ those HDUs show an explanatory message rather than a preview.
 - Preview image HDUs with a built-in VS Code-native viewer.
 - Zoom, pan, fit-to-view, and use pixel-preserving scale controls.
 - Switch colormaps, invert colors, and adjust stretch/scale modes.
+- Preview Bayer colour-filter-array frames (`BAYERPAT`) in colour. The control appears only for
+  mosaic frames and offers colour or mono; colour merges each 2x2 cell into one pixel.
 - Use ZScale, percentile presets, or Min/Max display scaling.
 - Read pixel coordinates and values from the status bar, including `BUNIT` when the header has one.
 - Show RA/Dec readout for supported linear celestial WCS pairs, labelled with the frame the header
