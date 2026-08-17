@@ -317,10 +317,9 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 		_token: vscode.CancellationToken
 	): Promise<void> {
 		// Extensions such as .cat are claimed by this editor but are usually plain text. Hand
-		// those straight back to the normal text editor rather than showing an empty preview.
+		// those straight back to the built-in text editor rather than showing an empty preview.
 		if (!document.isFits) {
-			webviewPanel.dispose();
-			await vscode.commands.executeCommand('vscode.openWith', document.uri, 'default');
+			await this.reopenAsText(document, webviewPanel);
 			return;
 		}
 
@@ -339,6 +338,51 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 			this.disposedPanels.add(webviewPanel);
 			messageSubscription.dispose();
 		});
+	}
+
+	/**
+	 * Replace this editor with the built-in text editor.
+	 *
+	 * The explanatory page is rendered first so the tab is never blank, and the panel is only
+	 * disposed once the text editor has actually opened -- disposing first leaves nothing behind
+	 * if the command fails.
+	 */
+	private async reopenAsText(document: FitsDocument, webviewPanel: vscode.WebviewPanel): Promise<void> {
+		webviewPanel.webview.options = { enableScripts: false };
+		webviewPanel.webview.html = this.getNotFitsHtml(webviewPanel.webview, document.documentData.fileName);
+
+		try {
+			await vscode.commands.executeCommand(
+				'vscode.openWith',
+				document.uri,
+				'default',
+				{ viewColumn: webviewPanel.viewColumn ?? vscode.ViewColumn.Active }
+			);
+			webviewPanel.dispose();
+		} catch {
+			// Leave the page up: it says what happened and how to open the file.
+		}
+	}
+
+	private getNotFitsHtml(webview: vscode.Webview, fileName: string): string {
+		const styleResetUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'reset.css'));
+		const styleVSCodeUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'vscode.css'));
+		return /* html */`
+			<!DOCTYPE html>
+			<html lang="en">
+			<head>
+				<meta charset="UTF-8">
+				<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource};">
+				<link href="${styleResetUri}" rel="stylesheet" />
+				<link href="${styleVSCodeUri}" rel="stylesheet" />
+				<title>Not a FITS file</title>
+			</head>
+			<body>
+				<p><strong>${escapeHtml(fileName)}</strong> is not a FITS file, so there is nothing to preview.</p>
+				<p>Opening it in the text editor instead. If that does not happen, use
+				<em>Open With&hellip;</em> from the file's context menu and pick <em>Text Editor</em>.</p>
+			</body>
+			</html>`;
 	}
 
 	private async onMessage(document: FitsDocument, panel: vscode.WebviewPanel, message: unknown): Promise<void> {
@@ -737,6 +781,14 @@ function readTableSort(args: Record<string, any> | undefined): TableSortRequest 
 		columnIndex: sort.columnIndex,
 		direction: sort.direction,
 	};
+}
+
+function escapeHtml(value: string): string {
+	return value
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;');
 }
 
 function emptyManifest(filePath: string): FitsManifest {

@@ -40,6 +40,10 @@
         const menu = document.createElement('div');
         menu.className = 'app-select-menu hidden';
         menu.setAttribute('role', 'listbox');
+        // Pressing inside the menu must not move focus. Without this the host blurs, the blur
+        // handler closes and detaches the menu, and the browser never delivers the click to the
+        // option -- so the selection is silently dropped and the user has to click twice.
+        menu.addEventListener('mousedown', (event) => event.preventDefault?.());
         if (settings.ariaLabel) {
             menu.setAttribute('aria-label', settings.ariaLabel);
         }
@@ -87,7 +91,26 @@
             entries.forEach((entry, position) => {
                 entry.item.classList.toggle('is-active', position === activeIndex);
             });
-            entries[activeIndex].item.scrollIntoView?.({ block: 'nearest' });
+            revealActiveOption();
+        }
+
+        /**
+         * Keep the active option in view by scrolling the menu itself. `scrollIntoView` would
+         * scroll whatever ancestor it needed to -- including the page -- which made the whole
+         * view jump the first time a menu opened.
+         */
+        function revealActiveOption() {
+            const item = entries[activeIndex]?.item;
+            if (!item || typeof item.offsetTop !== 'number' || typeof menu.scrollTop !== 'number') {
+                return;
+            }
+            const top = item.offsetTop;
+            const bottom = top + (item.offsetHeight || 0);
+            if (top < menu.scrollTop) {
+                menu.scrollTop = top;
+            } else if (bottom > menu.scrollTop + menu.clientHeight) {
+                menu.scrollTop = bottom - menu.clientHeight;
+            }
         }
 
         /** Set the value and tell listeners, exactly as choosing an option in a select would. */
@@ -135,8 +158,8 @@
             menu.classList.remove('hidden');
             host.setAttribute('aria-expanded', 'true');
             host.classList.add('is-open');
-            setActive(entries.findIndex((entry) => entry.value === currentValue));
             position();
+            setActive(entries.findIndex((entry) => entry.value === currentValue));
         }
 
         function close() {
@@ -154,7 +177,9 @@
         }
 
         function focusHost() {
-            host.focus?.();
+            // preventScroll: focusing an element inside a scrollable pane otherwise scrolls it
+            // into view, which is another way the layout can jump.
+            host.focus?.({ preventScroll: true });
         }
 
         host.addEventListener('mousedown', (event) => {

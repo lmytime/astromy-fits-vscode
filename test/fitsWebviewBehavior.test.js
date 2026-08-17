@@ -35,6 +35,43 @@ async function run() {
   await testLoadingBarAppearsWhileDataLoads();
   await testHeaderOmitsEmptyCounts();
   await testSelectsAreThemedListboxes();
+  await testOptionMousedownDoesNotDismissTheMenu();
+}
+
+/**
+ * Pressing on an option must not move focus away from the control. It used to: the host blurred,
+ * the blur handler closed and detached the menu, and the browser then had no element to deliver
+ * the click to -- so every other selection was silently dropped and the user had to click twice.
+ */
+async function testOptionMousedownDoesNotDismissTheMenu() {
+  const harness = createHarness();
+  await harness.init({ hdus: [fourDCubeHdu(0)] });
+
+  const select = harness.nodes.imagePane.querySelectorAll('.cube-axis-select')[0];
+  const menuOf = () => harness.body.querySelectorAll('div')
+    .find((node) => node.classList.contains('app-select-menu'));
+
+  for (const [step, optionIndex, expectedAxis] of [[1, 2, 2], [2, 1, 1], [3, 3, 3]]) {
+    select.listeners.keydown({ key: 'ArrowDown', preventDefault() {} });
+    const menu = menuOf();
+    assert(menu, `step ${step}: the menu should be open`);
+
+    // The press itself must be swallowed, so focus never leaves and the menu stays put.
+    let defaultPrevented = false;
+    menu.listeners.mousedown({ preventDefault() { defaultPrevented = true; } });
+    assert(defaultPrevented, `step ${step}: mousedown inside the menu must be prevented`);
+    assert(menuOf(), `step ${step}: the menu must survive the press so the click can land`);
+
+    const before = harness.requests.filter((request) => request.method === 'getImagePreview').length;
+    menu.querySelectorAll('div')
+      .filter((node) => node.classList.contains('app-select-option'))[optionIndex]
+      .listeners.click();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const requests = harness.requests.filter((request) => request.method === 'getImagePreview');
+    assert(requests.length > before, `step ${step}: the selection should have taken effect`);
+    assert.strictEqual(requests[requests.length - 1].args.xAxis, expectedAxis);
+  }
 }
 
 // A native <select> has its option list drawn by the platform, so the open menu can never match

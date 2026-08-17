@@ -101,6 +101,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com).
   formatting edge cases.
 
 ### Changed
+- Stop dropping every other dropdown selection. Pressing on an option moved focus off the
+  control, and the resulting blur closed and detached the menu before the browser could deliver
+  the click, so the choice was silently lost and the user had to click twice.
+- Stop the view jumping the first time a dropdown opens. The active option was scrolled into
+  view before the menu had been positioned, so the browser scrolled the page to reach it.
 - Replace the dropdowns with a themed listbox (`media/controls.js`). A native `<select>` has its
   option list drawn by the operating system, so the open menu arrived in the platform's font and
   colours no matter how the closed control was styled. The replacement keeps the `value`,
