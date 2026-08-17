@@ -99,9 +99,6 @@
                 toolbarHost: this.bottomMetaActions,
                 onCursorSample: (sample) => this._handleImageCursorSample(sample),
             });
-            this.cubeControlsHost = document.createElement('div');
-            this.cubeControlsHost.className = 'cube-controls hidden';
-            this.imagePane.insertBefore(this.cubeControlsHost, this.imagePane.firstChild);
             this.spectrumPanel = document.createElement('div');
             this.spectrumPanel.className = 'cube-spectrum-panel hidden';
             this.spectrumPanel.style.height = '180px';
@@ -377,7 +374,6 @@
                 this.spectrumDrag = null;
                 const hdu = this.manifest.hdus[this.selectedIndex];
                 this._sanitizeCubeState(hdu, state);
-                this._hideCubeControls();
                 this._renderSpectrumPanel(hdu, state);
                 this._scheduleCubeImageRefresh(hdu, true);
             };
@@ -618,10 +614,8 @@
             const requestToken = cubeState ? ++cubeState.requestToken : 0;
             const imageRequest = cubeState ? this._buildImageRequest(hdu, cubeState) : {};
             if (cubeState) {
-                this._hideCubeControls();
                 this._renderSpectrumPanel(hdu, cubeState);
             } else {
-                this._hideCubeControls();
                 this._hideSpectrumPanel();
             }
             if (options.preserveImage) {
@@ -885,169 +879,6 @@
             }
         }
 
-        _renderCubeControls(hdu, state) {
-            this._sanitizeCubeState(hdu, state);
-            const axes = getActiveAxes(hdu);
-            this.cubeControlsHost.innerHTML = '';
-            this.cubeControlsHost.classList.remove('hidden');
-
-            const axisGroup = document.createElement('div');
-            axisGroup.className = 'image-toolbar-group cube-axis-group';
-
-            const xSelect = createAxisSelect(axes, state.xAxis);
-            xSelect.addEventListener('change', () => {
-                this._setCubeDisplayAxis(hdu, state, 'xAxis', Number(xSelect.value));
-            });
-            const ySelect = createAxisSelect(axes, state.yAxis);
-            ySelect.addEventListener('change', () => {
-                this._setCubeDisplayAxis(hdu, state, 'yAxis', Number(ySelect.value));
-            });
-            axisGroup.append(
-                createLabeledControl('X', xSelect),
-                createLabeledControl('Y', ySelect),
-            );
-            this.cubeControlsHost.appendChild(axisGroup);
-
-            const sliceAxes = axes.filter((axis) => axis.index !== state.xAxis && axis.index !== state.yAxis);
-            sliceAxes.forEach((axis) => {
-                this.cubeControlsHost.appendChild(this._createCubeAxisControl(hdu, state, axis));
-            });
-        }
-
-        _createCubeAxisControl(hdu, state, axis) {
-            const row = document.createElement('div');
-            row.className = 'cube-axis-row';
-
-            const axisLabel = document.createElement('span');
-            axisLabel.className = 'cube-axis-label';
-            axisLabel.textContent = axisDisplayName(axis);
-
-            const modeSelect = document.createElement('select');
-            modeSelect.className = 'image-toolbar-select cube-mode-select';
-            [
-                ['sum', 'Sum'],
-                ['slice', 'Slice'],
-            ].forEach(([value, label]) => {
-                const option = document.createElement('option');
-                option.value = value;
-                option.textContent = label;
-                modeSelect.appendChild(option);
-            });
-            modeSelect.value = state.collapse?.axis === axis.index ? 'sum' : 'slice';
-            modeSelect.addEventListener('change', () => {
-                if (modeSelect.value === 'slice') {
-                    if (state.collapse?.axis === axis.index) {
-                        state.slices[axis.index] = clampInteger(state.collapse.start, 0, axis.size - 1);
-                    }
-                    state.collapse = null;
-                } else {
-                    state.collapse = {
-                        axis: axis.index,
-                        start: 0,
-                        end: axis.size - 1,
-                        method: 'sum',
-                    };
-                }
-                this._sanitizeCubeState(hdu, state);
-                this._renderCubeControls(hdu, state);
-                this._scheduleCubeImageRefresh(hdu, true);
-            });
-
-            row.append(axisLabel, modeSelect);
-            if (state.collapse?.axis === axis.index) {
-                row.appendChild(this._createCollapseRangeControls(hdu, state, axis));
-            } else {
-                row.appendChild(this._createSliceControls(hdu, state, axis));
-            }
-            return row;
-        }
-
-        _createSliceControls(hdu, state, axis) {
-            const controls = document.createElement('div');
-            controls.className = 'cube-range-controls';
-            const value = clampInteger(state.slices[axis.index] ?? 0, 0, axis.size - 1);
-            state.slices[axis.index] = value;
-
-            const range = document.createElement('input');
-            range.className = 'cube-range-input';
-            range.type = 'range';
-            range.min = '0';
-            range.max = String(axis.size - 1);
-            range.step = '1';
-            range.value = String(value);
-
-            const number = document.createElement('input');
-            number.className = 'cube-number-input';
-            number.type = 'number';
-            number.min = '0';
-            number.max = String(axis.size - 1);
-            number.step = '1';
-            number.value = String(value);
-
-            const updateValue = (rawValue, immediate) => {
-                const next = clampInteger(Number(rawValue), 0, axis.size - 1);
-                state.slices[axis.index] = next;
-                range.value = String(next);
-                number.value = String(next);
-                this._scheduleCubeImageRefresh(hdu, immediate);
-            };
-            range.addEventListener('input', () => updateValue(range.value, false));
-            range.addEventListener('change', () => updateValue(range.value, true));
-            number.addEventListener('input', () => updateValue(number.value, false));
-            number.addEventListener('change', () => updateValue(number.value, true));
-
-            controls.append(range, number);
-            return controls;
-        }
-
-        _createCollapseRangeControls(hdu, state, axis) {
-            const controls = document.createElement('div');
-            controls.className = 'cube-range-controls cube-collapse-controls';
-            const collapse = state.collapse;
-
-            const startRange = createRangeInput(axis.size, collapse.start);
-            const endRange = createRangeInput(axis.size, collapse.end);
-            const startNumber = createNumberInput(axis.size, collapse.start);
-            const endNumber = createNumberInput(axis.size, collapse.end);
-
-            const sync = () => {
-                startRange.value = String(state.collapse.start);
-                startNumber.value = String(state.collapse.start);
-                endRange.value = String(state.collapse.end);
-                endNumber.value = String(state.collapse.end);
-            };
-            const updateStart = (rawValue, immediate) => {
-                const start = clampInteger(Number(rawValue), 0, axis.size - 1);
-                state.collapse.start = start;
-                if (state.collapse.end < start) {
-                    state.collapse.end = start;
-                }
-                sync();
-                this._scheduleCubeImageRefresh(hdu, immediate);
-            };
-            const updateEnd = (rawValue, immediate) => {
-                const end = clampInteger(Number(rawValue), 0, axis.size - 1);
-                state.collapse.end = end;
-                if (state.collapse.start > end) {
-                    state.collapse.start = end;
-                }
-                sync();
-                this._scheduleCubeImageRefresh(hdu, immediate);
-            };
-
-            startRange.addEventListener('input', () => updateStart(startRange.value, false));
-            startRange.addEventListener('change', () => updateStart(startRange.value, true));
-            startNumber.addEventListener('input', () => updateStart(startNumber.value, false));
-            startNumber.addEventListener('change', () => updateStart(startNumber.value, true));
-            endRange.addEventListener('input', () => updateEnd(endRange.value, false));
-            endRange.addEventListener('change', () => updateEnd(endRange.value, true));
-            endNumber.addEventListener('input', () => updateEnd(endNumber.value, false));
-            endNumber.addEventListener('change', () => updateEnd(endNumber.value, true));
-
-            controls.append(startRange, endRange, startNumber, endNumber);
-            return controls;
-        }
-
         _setCubeDisplayAxis(hdu, state, key, axisIndex) {
             const axes = getActiveAxes(hdu);
             const otherKey = key === 'xAxis' ? 'yAxis' : 'xAxis';
@@ -1068,7 +899,6 @@
             state.spectrumFrame = null;
             state.spectrumSelection = null;
             this._sanitizeCubeState(hdu, state);
-            this._renderCubeControls(hdu, state);
             this._renderSpectrumPanel(hdu, state);
             this._scheduleCubeImageRefresh(hdu, true);
         }
@@ -1288,10 +1118,12 @@
 
             const sliceScrollControls = this._createSpectrumSliceScrollControls(hdu, state);
             const extraAxisControls = this._createExtraAxisControls(hdu, state);
+            const displayAxisControls = this._createDisplayAxisControls(hdu, state);
 
             this.spectrumToolbar.append(
                 axisLabel,
                 frameControls,
+                displayAxisControls,
                 createLabeledControl('Aperture Radius', radiusInput),
                 extraAxisControls,
                 axisRangeControls,
@@ -1327,6 +1159,32 @@
             toggle.title = 'Toggle wavelength/frequency frame';
             toggle.disabled = frames.length <= 1;
             controls.append(toggle);
+            return controls;
+        }
+
+        /**
+         * Which two axes are on screen. Only offered when there is an actual choice, i.e. the
+         * cube has more than two non-singleton axes, so an ordinary image never sees this.
+         */
+        _createDisplayAxisControls(hdu, state) {
+            const controls = document.createElement('div');
+            controls.className = 'cube-display-axis-controls';
+            const axes = getActiveAxes(hdu);
+            if (axes.length <= 2) {
+                controls.classList.add('hidden');
+                return controls;
+            }
+
+            const xSelect = createAxisSelect(axes, state.xAxis);
+            xSelect.addEventListener('change', () => {
+                this._setCubeDisplayAxis(hdu, state, 'xAxis', Number(xSelect.value));
+            });
+            const ySelect = createAxisSelect(axes, state.yAxis);
+            ySelect.addEventListener('change', () => {
+                this._setCubeDisplayAxis(hdu, state, 'yAxis', Number(ySelect.value));
+            });
+
+            controls.append(createLabeledControl('X', xSelect), createLabeledControl('Y', ySelect));
             return controls;
         }
 
@@ -1784,16 +1642,10 @@
             return visibleRange.start + clampInteger((offset / plotWidth) * visibleCount - 0.5, 0, Math.max(0, visibleCount - 1));
         }
 
-        _hideCubeControls() {
-            this.cubeControlsHost.classList.add('hidden');
-            this.cubeControlsHost.innerHTML = '';
-        }
-
         _hideAllDataPanes() {
             this.dataPlaceholder.classList.add('hidden');
             this.imagePane.classList.add('hidden');
             this.imagePreview.clear();
-            this._hideCubeControls();
             this._hideSpectrumPanel();
             this.tablePane.classList.add('hidden');
         }
@@ -2026,27 +1878,7 @@
         return label;
     }
 
-    function createRangeInput(size, value) {
-        const input = document.createElement('input');
-        input.className = 'cube-range-input';
-        input.type = 'range';
-        input.min = '0';
-        input.max = String(size - 1);
-        input.step = '1';
-        input.value = String(value);
-        return input;
-    }
 
-    function createNumberInput(size, value) {
-        const input = document.createElement('input');
-        input.className = 'cube-number-input';
-        input.type = 'number';
-        input.min = '0';
-        input.max = String(size - 1);
-        input.step = '1';
-        input.value = String(value);
-        return input;
-    }
 
     function isCubeHdu(hdu) {
         const activeAxes = getActiveAxes(hdu);

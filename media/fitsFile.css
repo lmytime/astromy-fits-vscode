@@ -234,6 +234,7 @@ footer a {
     z-index: 2;
 }
 
+.cube-display-axis-controls,
 .cube-extra-axis-controls {
     display: inline-flex;
     align-items: center;
@@ -409,38 +410,9 @@ footer a {
     letter-spacing: 0.04em;
 }
 
-.cube-controls {
-    display: flex;
-    align-items: center;
-    gap: 8px 12px;
-    flex-wrap: wrap;
-    padding: 6px 12px;
-    border-bottom: 1px solid var(--vscode-editorWidget-border);
-    background-color: var(--vscode-editor-background);
-    flex-shrink: 0;
-}
 
-.cube-axis-group {
-    padding-right: 4px;
-}
 
-.cube-axis-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    flex-wrap: wrap;
-}
 
-.cube-axis-label {
-    max-width: 180px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--vscode-descriptionForeground);
-    font-size: 12px;
-    font-family: SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace;
-}
 
 .cube-field {
     min-width: 0;
@@ -450,28 +422,9 @@ footer a {
     max-width: 180px;
 }
 
-.cube-mode-select {
-    max-width: 92px;
-}
 
-.cube-range-controls {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 180px;
-    max-width: min(360px, 100%);
-    flex: 1 1 220px;
-}
 
-.cube-collapse-controls {
-    flex-wrap: wrap;
-}
 
-.cube-range-input {
-    min-width: 110px;
-    flex: 1 1 120px;
-    accent-color: var(--vscode-button-background);
-}
 
 .cube-number-input {
     width: 64px !important;

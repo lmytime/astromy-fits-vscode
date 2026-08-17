@@ -26,6 +26,34 @@ async function run() {
   await testTableOffersCsvExportOfTheCurrentView();
   await testHduTreeIsKeyboardOperable();
   await testCollapseToggleIsKeyboardOperable();
+  await testCubeExposesDisplayAxisSelection();
+  await testTwoDimensionalImageHasNoAxisControls();
+}
+
+// Choosing which axes are on screen -- a position-velocity cut, say -- was unreachable: the
+// controls existed but nothing ever rendered them.
+async function testCubeExposesDisplayAxisSelection() {
+  const harness = createHarness();
+  await harness.init({ hdus: [fourDCubeHdu(0)] });
+
+  const selects = harness.nodes.imagePane.querySelectorAll('.cube-axis-select');
+  assert.strictEqual(selects.length, 2, 'a cube should offer an X and a Y axis selector');
+
+  const before = harness.requests.filter((request) => request.method === 'getImagePreview').length;
+  selects[0].value = '2';
+  selects[0].listeners.change();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const imageRequests = harness.requests.filter((request) => request.method === 'getImagePreview');
+  assert(imageRequests.length > before, 'changing the display axis should re-request the slice');
+  assert.strictEqual(imageRequests[imageRequests.length - 1].args.xAxis, 2);
+}
+
+// A plain 2-D image has no axis choice to make, so it must not grow cube controls.
+async function testTwoDimensionalImageHasNoAxisControls() {
+  const harness = createHarness();
+  await harness.init({ hdus: [imageHdu(0, true)] });
+  assert.strictEqual(harness.nodes.imagePane.querySelectorAll('.cube-axis-select').length, 0);
 }
 
 // The HDU tree was mouse-only: rows could not be reached or activated from the keyboard.
@@ -317,8 +345,8 @@ async function testCubeSpectrumPanelReplacesTopCubeControls() {
     hdus: [cubeHduWithSingletonAxis(0)],
   });
 
-  const topCubeControls = harness.nodes.imagePane.querySelectorAll('.cube-controls')[0];
-  assert(topCubeControls.classList.contains('hidden'), 'Expected top cube dimension controls to stay hidden');
+  // The top dimension row was replaced by the bottom spectrum panel; it should not exist at all.
+  assert.strictEqual(harness.nodes.imagePane.querySelectorAll('.cube-controls').length, 0);
   assert.strictEqual(harness.nodes.imagePane.querySelectorAll('.cube-axis-row').length, 0);
 
   const spectrumPanel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-panel')[0];
