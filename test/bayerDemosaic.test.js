@@ -1,8 +1,10 @@
 // Tests for colour-filter-array (Bayer) rendering in media/simpleFitsImagePreview.js.
 //
-// The mosaic is indexed in FITS array coordinates, where row 0 is the first row stored and
-// therefore the bottom of the displayed image. Getting that convention wrong still produces a
-// picture, just one with the colours wrong and a fine checkerboard through it, so the phase is
+// Bayer mode merges each 2x2 mosaic cell into one colour pixel, so the raster it produces is
+// half the size of the image in each direction; _render stretches it back across the image
+// extent. The mosaic is indexed in FITS array coordinates, where row 0 is the first row stored
+// and therefore the bottom of the displayed image. Getting that convention wrong still produces
+// a picture, just one with the colours wrong and a fine checkerboard through it, so the phase is
 // asserted explicitly here.
 const assert = require('assert');
 const { readFileSync } = require('fs');
@@ -13,6 +15,7 @@ function run() {
   const viewer = loadViewer();
 
   testPatternsMapToTheRightChannels(viewer);
+  testSuperpixelAveragesTheTwoGreens(viewer);
   testPatternPhaseFollowsFitsRowOrder(viewer);
   testOffsetsShiftTheMosaic(viewer);
   testMonoModeIgnoresTheMosaic(viewer);
@@ -51,11 +54,11 @@ function renderMosaic(viewer, { pattern, values, width = 4, height = 4, xOffset 
   instance._rebuildRaster();
 
   return {
-    width,
-    height,
-    // Sample by display coordinates, which run top-down.
+    width: captured.width,
+    height: captured.height,
+    // Sample the produced raster by its own (superpixel) display coordinates, top-down.
     at: (x, displayY) => {
-      const index = (displayY * width + x) * 4;
+      const index = (displayY * captured.width + x) * 4;
       return [captured.data[index], captured.data[index + 1], captured.data[index + 2]];
     },
   };
@@ -79,14 +82,40 @@ function testPatternsMapToTheRightChannels(viewer) {
       values: (x, y) => CHANNEL_VALUES[channelAt(x, y)],
     });
 
-    // Interior pixel, away from the edge clamping. Display row 1 is FITS row height-2.
-    const [red, green, blue] = rendered.at(1, 1);
+    assert.strictEqual(rendered.width, 2, `${pattern}: a 4x4 mosaic merges into 2x2 superpixels`);
+    assert.strictEqual(rendered.height, 2);
+
+    const [red, green, blue] = rendered.at(0, 0);
     assert.deepStrictEqual(
       [red, green, blue],
       [191, 128, 64],
-      `${pattern}: expected the constant per-channel values to survive demosaicing`
+      `${pattern}: each channel's own sensels should reach its output channel`
     );
   }
+}
+
+// Every output channel comes from a real sensel: the two greens are averaged, not interpolated
+// from a neighbouring block.
+function testSuperpixelAveragesTheTwoGreens(viewer) {
+  const rendered = renderMosaic(viewer, {
+    pattern: 'RGGB',
+    width: 2,
+    height: 2,
+    // FITS row 0 is R,G and row 1 is G,B for RGGB. Give the two greens different values.
+    values: (x, y) => {
+      if (y === 0) {
+        return x === 0 ? 300 : 100;
+      }
+      return x === 0 ? 300 : 200;
+    },
+  });
+
+  assert.strictEqual(rendered.width, 1);
+  assert.strictEqual(rendered.height, 1);
+  const [red, green, blue] = rendered.at(0, 0);
+  // Greens are 100 and 300, so the merged green is 200 -- the same as blue here.
+  assert.strictEqual(green, blue, 'the two green sensels should be averaged');
+  assert(red > green, `red 300 should exceed the averaged green 200; got ${[red, green, blue]}`);
 }
 
 // The decisive check: an image whose bottom FITS row starts with red must render red at the
@@ -100,7 +129,7 @@ function testPatternPhaseFollowsFitsRowOrder(viewer) {
     values: (x, y) => (y === 0 && x % 2 === 0 ? 400 : 0),
   });
 
-  const bottom = rendered.at(0, height - 1);
+  const bottom = rendered.at(0, rendered.height - 1);
   const top = rendered.at(0, 0);
   assert(bottom[0] > 200, `expected red at the bottom display row, got ${bottom}`);
   assert.strictEqual(top[0], 0, `expected no red at the top display row, got ${top}`);
@@ -118,8 +147,13 @@ function testOffsetsShiftTheMosaic(viewer) {
     pattern: 'GRBG',
     values: (x, y) => CHANNEL_VALUES[LAYOUTS.GRBG[(y & 1) * 2 + (x & 1)]],
   });
-  assert.deepStrictEqual(withOffset.at(1, 1), withoutOffset.at(1, 1));
+  assert.deepStrictEqual(withOffset.at(0, 0), withoutOffset.at(0, 0));
   assert.notDeepStrictEqual(layout, LAYOUTS.GRBG);
+
+  // The offset also moves where blocks start, so the leading half-cell column is dropped:
+  // a 4-wide frame yields one superpixel column with the offset and two without.
+  assert.strictEqual(withOffset.width, 1, 'the block grid must start on the pattern boundary');
+  assert.strictEqual(withoutOffset.width, 2);
 }
 
 function testMonoModeIgnoresTheMosaic(viewer) {
@@ -128,6 +162,7 @@ function testMonoModeIgnoresTheMosaic(viewer) {
     mode: 'mono',
     values: (x, y) => CHANNEL_VALUES[LAYOUTS.RGGB[(y & 1) * 2 + (x & 1)]],
   });
+  assert.strictEqual(rendered.width, 4, 'mono mode keeps full resolution');
   const [red, green, blue] = rendered.at(1, 1);
   assert.strictEqual(red, green, 'mono mode must render a grey ramp');
   assert.strictEqual(green, blue, 'mono mode must render a grey ramp');
@@ -148,7 +183,7 @@ function testChannelBalanceNeutralisesACast(viewer) {
     },
   });
 
-  const [red, green, blue] = rendered.at(15, 15);
+  const [red, green, blue] = rendered.at(7, 7);
   assert(
     Math.abs(green - red) <= 6 && Math.abs(green - blue) <= 6,
     `expected the balance to remove the green cast, got ${[red, green, blue]}`

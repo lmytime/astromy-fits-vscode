@@ -516,10 +516,13 @@
             // pixel allocated two short-lived arrays for each of up to 32 million pixels, which
             // froze the UI for seconds on every stretch/colormap/scale change.
             if (this._isBayerColor()) {
-                this._rebuildBayerRaster(imageData, low, span);
-                this.offscreenCanvas.width = width;
-                this.offscreenCanvas.height = height;
-                this.offscreenContext.putImageData(imageData, 0, 0);
+                // Superpixel output is half size in each direction; _render stretches the
+                // offscreen canvas across the image extent, so a block shows as a 2x2 square and
+                // pixel coordinates, WCS and overlays all stay in original image space.
+                const superpixels = this._rebuildBayerRaster(low, span);
+                this.offscreenCanvas.width = superpixels.width;
+                this.offscreenCanvas.height = superpixels.height;
+                this.offscreenContext.putImageData(superpixels, 0, 0);
                 return;
             }
 
@@ -555,15 +558,17 @@
         }
 
         /**
-         * Demosaic the colour-filter-array frame with bilinear interpolation: each pixel keeps
-         * its own filter's value and takes the two missing channels from its neighbours.
+         * Merge each 2x2 mosaic cell into one colour pixel: red and blue from their own sensels,
+         * green from the average of the two. This is the superpixel demosaic -- it halves the
+         * resolution but every output pixel is measured rather than interpolated, so there is no
+         * colour fringing on sharp edges and no invented detail, which matters when the pixels
+         * are the measurement.
          *
-         * The pattern is indexed in FITS array coordinates, where row 0 is the first row stored
+         * The mosaic is indexed in FITS array coordinates, where row 0 is the first row stored
          * and therefore the bottom of the displayed image.
          */
-        _rebuildBayerRaster(imageData, low, span) {
+        _rebuildBayerRaster(low, span) {
             const { width, height, pixels, bayer } = this.imageState;
-            const target = imageData.data;
             const stretchMode = this.stretchMode;
             const offsetX = bayer.xOffset || 0;
             const offsetY = bayer.yOffset || 0;
@@ -571,71 +576,60 @@
 
             // Channel of the pixel at FITS coordinates (x, y): 0 = red, 1 = green, 2 = blue.
             const channelAt = (x, y) => pattern[((y + offsetY) & 1) * 2 + ((x + offsetX) & 1)];
-            const valueAt = (x, y) => {
-                const clampedX = x < 0 ? 0 : x >= width ? width - 1 : x;
-                const clampedY = y < 0 ? 0 : y >= height ? height - 1 : y;
-                return pixels[clampedY * width + clampedX];
-            };
-            // Average only the neighbours that carry a real value; near the border some of the
-            // clamped samples repeat, which is the usual edge handling for bilinear demosaic.
-            const meanOf = (values) => {
-                let total = 0;
-                let count = 0;
-                for (const value of values) {
-                    if (Number.isFinite(value)) {
-                        total += value;
-                        count += 1;
-                    }
-                }
-                return count ? total / count : Number.NaN;
-            };
+            // Blocks start on the pattern boundary so each one holds exactly one red, one blue
+            // and two green sensels.
+            const originX = offsetX & 1;
+            const originY = offsetY & 1;
+            const blockWidth = Math.max(1, Math.floor((width - originX) / 2));
+            const blockHeight = Math.max(1, Math.floor((height - originY) / 2));
+
             const balance = this._bayerChannelBalance(channelAt);
-            const toByte = (value, channel) => {
-                if (!Number.isFinite(value)) {
+            const toByte = (value, count, channel) => {
+                if (!count || !Number.isFinite(value)) {
                     return 0;
                 }
-                const balanced = value * balance[channel].gain + balance[channel].offset;
+                const balanced = (value / count) * balance[channel].gain + balance[channel].offset;
                 let normalized = (balanced - low) / span;
                 normalized = normalized < 0 ? 0 : normalized > 1 ? 1 : normalized;
                 return Math.round(applyStretch(normalized, stretchMode) * 255);
             };
 
-            const rgb = [0, 0, 0];
-            for (let displayY = 0; displayY < height; displayY += 1) {
-                const y = height - 1 - displayY;
-                for (let x = 0; x < width; x += 1) {
-                    const channel = channelAt(x, y);
-                    const own = pixels[y * width + x];
+            const imageData = new ImageData(blockWidth, blockHeight);
+            const target = imageData.data;
+            const totals = [0, 0, 0];
+            const counts = [0, 0, 0];
 
-                    if (channel === 1) {
-                        // Green site: the red and blue neighbours lie along opposite axes, and
-                        // which axis is which depends on the row's own pattern.
-                        const horizontalChannel = channelAt(x - 1, y);
-                        rgb[1] = own;
-                        const horizontal = meanOf([valueAt(x - 1, y), valueAt(x + 1, y)]);
-                        const vertical = meanOf([valueAt(x, y - 1), valueAt(x, y + 1)]);
-                        rgb[0] = horizontalChannel === 0 ? horizontal : vertical;
-                        rgb[2] = horizontalChannel === 0 ? vertical : horizontal;
-                    } else {
-                        // Red or blue site: green from the four orthogonal neighbours, the
-                        // opposite colour from the four diagonals.
-                        rgb[channel] = own;
-                        rgb[1] = meanOf([
-                            valueAt(x - 1, y), valueAt(x + 1, y), valueAt(x, y - 1), valueAt(x, y + 1),
-                        ]);
-                        rgb[channel === 0 ? 2 : 0] = meanOf([
-                            valueAt(x - 1, y - 1), valueAt(x + 1, y - 1),
-                            valueAt(x - 1, y + 1), valueAt(x + 1, y + 1),
-                        ]);
+            for (let blockY = 0; blockY < blockHeight; blockY += 1) {
+                // Blocks are laid out bottom-up in FITS order and drawn top-down.
+                const baseY = originY + blockY * 2;
+                const targetRow = (blockHeight - 1 - blockY) * blockWidth;
+                for (let blockX = 0; blockX < blockWidth; blockX += 1) {
+                    const baseX = originX + blockX * 2;
+                    totals[0] = totals[1] = totals[2] = 0;
+                    counts[0] = counts[1] = counts[2] = 0;
+
+                    for (let dy = 0; dy < 2; dy += 1) {
+                        const y = baseY + dy;
+                        const rowStart = y * width;
+                        for (let dx = 0; dx < 2; dx += 1) {
+                            const value = pixels[rowStart + baseX + dx];
+                            if (Number.isFinite(value)) {
+                                const channel = channelAt(baseX + dx, y);
+                                totals[channel] += value;
+                                counts[channel] += 1;
+                            }
+                        }
                     }
 
-                    const targetIndex = (displayY * width + x) * 4;
-                    target[targetIndex] = toByte(rgb[0], 0);
-                    target[targetIndex + 1] = toByte(rgb[1], 1);
-                    target[targetIndex + 2] = toByte(rgb[2], 2);
+                    const targetIndex = (targetRow + blockX) * 4;
+                    target[targetIndex] = toByte(totals[0], counts[0], 0);
+                    target[targetIndex + 1] = toByte(totals[1], counts[1], 1);
+                    target[targetIndex + 2] = toByte(totals[2], counts[2], 2);
                     target[targetIndex + 3] = 255;
                 }
             }
+
+            return imageData;
         }
 
         /**
