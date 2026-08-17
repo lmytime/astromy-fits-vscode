@@ -157,6 +157,21 @@ export interface LinearCelestialWcs {
 	crpix: [number, number];
 	crval: [number, number];
 	cd: [[number, number], [number, number]];
+	/** Forward SIP distortion polynomials, when CTYPE carries the -SIP suffix. */
+	sip?: SipDistortion | null;
+}
+
+/**
+ * Simple Imaging Polynomial distortion. The forward transform adds f(u, v) and g(u, v) to the
+ * pixel offsets from the reference pixel before the CD matrix is applied, where u and v are
+ * those offsets and the coefficients come from A_p_q and B_p_q.
+ */
+export interface SipDistortion {
+	aOrder: number;
+	bOrder: number;
+	/** a[p][q] and b[p][q]; missing terms are zero. */
+	a: number[][];
+	b: number[][];
 }
 
 export interface TableColumn {
@@ -2466,6 +2481,9 @@ export function scaleWcsForDownsample(wcs: LinearCelestialWcs | null, downsample
 	}
 	return {
 		...wcs,
+		// SIP is defined in full-resolution pixel offsets; rescaling it is not a matter of
+		// scaling the coefficients, so drop it rather than apply it to the wrong grid.
+		sip: null,
 		crpix: [(wcs.crpix[0] - 1) / downsample + 1, (wcs.crpix[1] - 1) / downsample + 1],
 		cd: [
 			[wcs.cd[0][0] * downsample, wcs.cd[0][1] * downsample],
@@ -2516,6 +2534,8 @@ function extractCelestialWcsForAxes(header: Record<string, any>, xAxis: number, 
 	}
 
 	const projection = readProjectionCode(header, raAxis, decAxis);
+	// SIP is only meaningful on the detector axes in their natural order.
+	const sip = xAxis === 0 && yAxis === 1 ? readSipDistortion(header) : null;
 	return {
 		frame: readCelestialFrame(header),
 		unit: 'deg',
@@ -2523,6 +2543,7 @@ function extractCelestialWcsForAxes(header: Record<string, any>, xAxis: number, 
 		crpix: [header[`CRPIX${xAxis + 1}`], header[`CRPIX${yAxis + 1}`]],
 		crval: [header[`CRVAL${raAxis + 1}`] * unitScale1, header[`CRVAL${decAxis + 1}`] * unitScale2],
 		cd: matrix,
+		sip,
 	};
 }
 
@@ -2622,9 +2643,50 @@ function computeCdMatrix(header: Record<string, any>): [[number, number], [numbe
  * projection code. Reporting the real code lets the viewer deproject properly instead of
  * treating everything that is not TAN as a plain linear offset.
  */
+/**
+ * Read the forward SIP coefficients. Present on HST and JWST products, where ignoring them puts
+ * the coordinate readout off by of order an arcsecond at the corners of the detector.
+ */
+function readSipDistortion(header: Record<string, any>): SipDistortion | null {
+	const declaresSip = [0, 1].some(axis => readAxisCtype(header, axis).includes('-SIP'));
+	const aOrder = asNumber(header.A_ORDER);
+	const bOrder = asNumber(header.B_ORDER);
+	if (!declaresSip || typeof aOrder !== 'number' || typeof bOrder !== 'number') {
+		return null;
+	}
+
+	const readCoefficients = (prefix: string, order: number): number[][] => {
+		const table: number[][] = [];
+		for (let p = 0; p <= order; p += 1) {
+			table.push(new Array<number>(order + 1).fill(0));
+			for (let q = 0; q <= order - p; q += 1) {
+				table[p][q] = asNumber(header[`${prefix}_${p}_${q}`]) ?? 0;
+			}
+		}
+		return table;
+	};
+
+	const distortion: SipDistortion = {
+		aOrder: Math.max(0, Math.trunc(aOrder)),
+		bOrder: Math.max(0, Math.trunc(bOrder)),
+		a: readCoefficients('A', Math.max(0, Math.trunc(aOrder))),
+		b: readCoefficients('B', Math.max(0, Math.trunc(bOrder))),
+	};
+	const hasAnyTerm = distortion.a.some(row => row.some(value => value !== 0))
+		|| distortion.b.some(row => row.some(value => value !== 0));
+	return hasAnyTerm ? distortion : null;
+}
+
 function readProjectionCode(header: Record<string, any>, raAxis: number, decAxis: number): string {
-	const raCode = readAxisCtype(header, raAxis).split('-').filter(Boolean).pop() ?? '';
-	const decCode = readAxisCtype(header, decAxis).split('-').filter(Boolean).pop() ?? '';
+	// 'RA---TAN-SIP' is a TAN projection with a distortion suffix; the suffix is not the
+	// projection, and treating it as one drops the frame onto the approximate linear path.
+	const codeOf = (axis: number): string => readAxisCtype(header, axis)
+		.replace(/-SIP$/, '')
+		.split('-')
+		.filter(Boolean)
+		.pop() ?? '';
+	const raCode = codeOf(raAxis);
+	const decCode = codeOf(decAxis);
 	if (raCode && raCode === decCode && raCode !== 'RA' && decCode !== 'DEC') {
 		return raCode;
 	}

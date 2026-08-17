@@ -324,6 +324,50 @@ function run() {
     }
   }
 
+  // SIP distortion. Reference values from astropy 6.0.1 with the same coefficients; ignoring
+  // SIP costs up to 1.2 arcsec at the detector corners on the JWST frames in exampleFiles/.
+  const sipWcs = {
+    frame: 'ICRS',
+    unit: 'deg',
+    projection: 'TAN',
+    crpix: [1024, 1024],
+    crval: [150.1, 2.2],
+    cd: [[-1e-5, 0], [0, 1e-5]],
+    sip: {
+      aOrder: 2,
+      bOrder: 2,
+      a: [[0, 0, 1.7e-6], [0, -1.2e-5, 0], [-1.8e-6, 0, 0]],
+      b: [[0, 0, -9e-7], [0, 8e-6, 0], [2.5e-6, 0, 0]],
+    },
+  };
+  const sipSamples = [
+    { x: 1, y: 1, ra: 150.11036419883797, dec: 2.1898704310970785 },
+    { x: 512, y: 700, ra: 150.1051466229304, dec: 2.1967788710055904 },
+    { x: 2048, y: 2048, ra: 150.08987934791693, dec: 2.2103406287352474 },
+    { x: 1024, y: 1024, ra: 150.1, dec: 2.200000000000003 },
+  ];
+  let sipCorrectionSeen = 0;
+  for (const sample of sipSamples) {
+    const world = computeWorldCoordinates(sipWcs, sample.x, sample.y);
+    const deltaRa = Math.abs(((world.raDeg - sample.ra + 180) % 360) - 180)
+      * Math.cos(sample.dec * Math.PI / 180);
+    assert(
+      deltaRa < MILLIARCSEC_IN_DEG && Math.abs(world.decDeg - sample.dec) < MILLIARCSEC_IN_DEG,
+      `SIP at (${sample.x}, ${sample.y}): off by ${(deltaRa * 3600).toFixed(4)} arcsec in RA`
+    );
+
+    // The same position without SIP must differ, or the polynomial is not being applied.
+    const undistorted = computeWorldCoordinates({ ...sipWcs, sip: null }, sample.x, sample.y);
+    sipCorrectionSeen = Math.max(
+      sipCorrectionSeen,
+      Math.abs(undistorted.decDeg - world.decDeg) * 3600
+    );
+  }
+  assert(
+    sipCorrectionSeen > 0.05,
+    `the SIP terms should move the answer measurably; largest shift was ${sipCorrectionSeen} arcsec`
+  );
+
   // An unknown projection still gets the cos(dec) correction and is flagged as approximate.
   const unknown = computeWorldCoordinates(
     { frame: 'FK5', unit: 'deg', projection: 'LINEAR', crpix: [1, 1], crval: [10, 60], cd: [[-1e-3, 0], [0, 1e-3]] },

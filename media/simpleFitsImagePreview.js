@@ -1061,8 +1061,15 @@
             return null;
         }
 
-        const dx = xCoord - wcs.crpix[0];
-        const dy = yCoord - wcs.crpix[1];
+        let dx = xCoord - wcs.crpix[0];
+        let dy = yCoord - wcs.crpix[1];
+        if (wcs.sip) {
+            // SIP corrects the pixel offsets before the linear transform, not after it.
+            const correctedX = dx + evaluateSipPolynomial(wcs.sip.a, wcs.sip.aOrder, dx, dy);
+            const correctedY = dy + evaluateSipPolynomial(wcs.sip.b, wcs.sip.bOrder, dx, dy);
+            dx = correctedX;
+            dy = correctedY;
+        }
         const xiDeg = wcs.cd[0][0] * dx + wcs.cd[0][1] * dy;
         const etaDeg = wcs.cd[1][0] * dx + wcs.cd[1][1] * dy;
 
@@ -1087,6 +1094,27 @@
             unit: 'deg',
             approximate: true,
         };
+    }
+
+    /** Sum of coefficients[p][q] * u^p * v^q over the triangle p + q <= order. */
+    function evaluateSipPolynomial(coefficients, order, u, v) {
+        let total = 0;
+        let uPower = 1;
+        for (let p = 0; p <= order; p += 1) {
+            const row = coefficients[p];
+            if (row) {
+                let vPower = 1;
+                for (let q = 0; q <= order - p; q += 1) {
+                    const coefficient = row[q];
+                    if (coefficient) {
+                        total += coefficient * uPower * vPower;
+                    }
+                    vPower *= v;
+                }
+            }
+            uPower *= u;
+        }
+        return total;
     }
 
     function projectTan(ra0Deg, dec0Deg, xiDeg, etaDeg, frame) {
