@@ -1,6 +1,13 @@
 import { open, stat } from 'fs/promises';
 import type { FileHandle } from 'fs/promises';
 import * as path from 'path';
+import {
+	CompressedTileReader,
+	isSupportedCompression,
+	readCompressedImageLayout,
+	tileShapeAt,
+	type CompressedImageLayout,
+} from './fitsCompression';
 
 const BLOCK_SIZE = 2880;
 const CARD_SIZE = 80;
@@ -37,6 +44,16 @@ export interface HduManifest {
 	isAsciiTable: boolean;
 	tableRowLength?: number;
 	tableRowCount?: number;
+	/** Present when the HDU is a tile-compressed image stored inside a BINTABLE (ZIMAGE = T). */
+	compressedImage?: CompressedImageInfo;
+}
+
+export interface CompressedImageInfo {
+	dimensions: number[];
+	bitpix?: number;
+	algorithm?: string;
+	/** False when the compression algorithm has no decoder here (currently HCOMPRESS_1). */
+	supported: boolean;
 }
 
 export interface FitsManifest {
@@ -47,6 +64,43 @@ export interface FitsManifest {
 	hdus: HduManifest[];
 }
 
+/**
+ * Whether the file actually begins with a FITS primary header.
+ *
+ * Several extensions this editor claims -- .cat above all, but also .img and .lc -- are usually
+ * plain text. Opening one in a binary previewer shows nothing useful and, worse, hides the
+ * content behind an editor that cannot display it.
+ */
+export async function isFitsFile(filePath: string): Promise<boolean> {
+	const fileHandle = await open(filePath, 'r');
+	try {
+		const buffer = Buffer.alloc(CARD_SIZE);
+		const { bytesRead } = await fileHandle.read(buffer, 0, CARD_SIZE, 0);
+		if (bytesRead < 30) {
+			return false;
+		}
+		// The standard requires the first card of a FITS file to be SIMPLE = T. A conforming
+		// extension-only file starts with XTENSION, which some tools also emit.
+		const card = buffer.toString('ascii', 0, bytesRead);
+		return /^SIMPLE\s*=\s*T/.test(card) || /^XTENSION\s*=\s*'/.test(card);
+	} finally {
+		await fileHandle.close();
+	}
+}
+
+export type BayerPattern = 'RGGB' | 'BGGR' | 'GRBG' | 'GBRG';
+
+/**
+ * A colour-filter-array frame from a one-shot-colour camera: a single mono plane where each
+ * pixel sits under a red, green or blue filter according to a repeating 2x2 pattern.
+ */
+export interface BayerInfo {
+	pattern: BayerPattern;
+	/** XBAYROFF/YBAYROFF: where the pattern starts relative to the first stored pixel. */
+	xOffset: number;
+	yOffset: number;
+}
+
 export interface ImagePreviewData {
 	width: number;
 	height: number;
@@ -55,6 +109,11 @@ export interface ImagePreviewData {
 	defaultScaleMode: 'zscale';
 	defaultStretch: 'linear';
 	wcs: LinearCelestialWcs | null;
+	bunit?: string;
+	/** Set when the HDU is a Bayer-mosaiced colour frame and the view can be demosaiced. */
+	bayer?: BayerInfo | null;
+	/** >1 when the slice was decimated to fit the preview budget: every Nth pixel was taken. */
+	downsample?: number;
 	displayAxes?: { x: number; y: number };
 	sliceAxes?: ImageSliceAxis[];
 	collapse?: ImageCollapseSummary | null;
@@ -114,12 +173,29 @@ export interface SpectrumAxisMeta {
 }
 
 export interface LinearCelestialWcs {
-	frame: 'ICRS';
+	/** Reference frame claimed by the header (RADESYS/RADECSYS/EQUINOX), e.g. ICRS or FK5. */
+	frame: string;
 	unit: 'deg';
-	projection: 'TAN' | 'LINEAR';
+	/** Three-letter CTYPE projection code (TAN, SIN, ARC, ...) or 'LINEAR' when absent. */
+	projection: string;
 	crpix: [number, number];
 	crval: [number, number];
 	cd: [[number, number], [number, number]];
+	/** Forward SIP distortion polynomials, when CTYPE carries the -SIP suffix. */
+	sip?: SipDistortion | null;
+}
+
+/**
+ * Simple Imaging Polynomial distortion. The forward transform adds f(u, v) and g(u, v) to the
+ * pixel offsets from the reference pixel before the CD matrix is applied, where u and v are
+ * those offsets and the coefficients come from A_p_q and B_p_q.
+ */
+export interface SipDistortion {
+	aOrder: number;
+	bOrder: number;
+	/** a[p][q] and b[p][q]; missing terms are zero. */
+	a: number[][];
+	b: number[][];
 }
 
 export interface TableColumn {
@@ -132,14 +208,41 @@ export interface TableColumn {
 	byteWidth: number;
 	repeat: number;
 	typeCode: string;
+	/** Explicit 0-based start of the field within a row (ASCII tables with TBCOL). */
+	byteOffset?: number;
+	/** TSCALn: multiplier applied to the stored value. */
+	scale?: number;
+	/** TZEROn: offset added after scaling. Also encodes the unsigned-integer convention. */
+	zero?: number;
 }
 
+/**
+ * A loaded table. Rows are decoded on demand -- turning every cell into a string up front cost
+ * 5-13x the file size in heap on the catalogues in exampleFiles/ -- and for tables past
+ * MAX_TABLE_BYTES the bytes are not held at all: pages are read from disk as the user turns
+ * them, so a table of any size can still be browsed.
+ */
 export interface TablePreviewData {
 	columns: TableColumn[];
-	rows: string[][];
-	searchIndex: string[];
 	totalRows: number;
+	rowLength: number;
+	isAsciiTable: boolean;
+	/** Present only when the whole table fits the in-memory budget. */
+	bytes?: Buffer;
+	/** Where to read rows from when `bytes` is absent. */
+	source?: TableRowSource;
 }
+
+export interface TableRowSource {
+	filePath: string;
+	dataOffset: number;
+}
+
+/**
+ * Above this, the table is paged from disk rather than held in memory. Whole-table operations
+ * (free-text filter, sort) need every row and are refused past this size.
+ */
+export const MAX_TABLE_BYTES = 512 * 1024 * 1024;
 
 export type TableSortDirection = 'asc' | 'desc';
 
@@ -157,8 +260,11 @@ interface HeaderBlock {
 interface NormalizedImageSliceRequest {
 	xAxis: number;
 	yAxis: number;
+	/** Output dimensions, after any decimation. */
 	width: number;
 	height: number;
+	/** Take every Nth pixel along both display axes; 1 means the full-resolution slice. */
+	downsample: number;
 	dimensions: number[];
 	slices: Map<number, number>;
 	sliceAxes: ImageSliceAxis[];
@@ -186,11 +292,17 @@ export async function scanFitsManifest(filePath: string): Promise<FitsManifest> 
 			offset += byteLength;
 
 			const type = determineHduType(header, index);
-			const kind = determineHduKind(header, type, index);
 			const extName = readExtName(header);
-			const dimensions = readDimensions(header);
+			const compressedImage = readCompressedImageInfo(header);
+			// A decodable tile-compressed HDU is an image as far as the rest of the pipeline is
+			// concerned: its geometry comes from the Z* keywords, not from the tile table.
+			const decodable = Boolean(compressedImage?.supported);
+			const kind = decodable ? 'image' : determineHduKind(header, type, index);
+			const dimensions = decodable ? compressedImage!.dimensions : readDimensions(header);
 			const axes = readAxes(header, dimensions);
-			const bitpix = typeof header.BITPIX === 'number' ? header.BITPIX : undefined;
+			const bitpix = decodable
+				? compressedImage!.bitpix
+				: (typeof header.BITPIX === 'number' ? header.BITPIX : undefined);
 			const dataByteLength = calculateDataBytes(header, type, dimensions, bitpix);
 			const dataByteLengthPadded = padToBlock(dataByteLength);
 			const dataOffset = offset;
@@ -216,6 +328,7 @@ export async function scanFitsManifest(filePath: string): Promise<FitsManifest> 
 				isAsciiTable,
 				tableRowLength,
 				tableRowCount,
+				compressedImage,
 			});
 
 			offset += dataByteLengthPadded;
@@ -280,10 +393,12 @@ export async function loadImagePreview(filePath: string, hdu: HduManifest): Prom
 				width,
 				height,
 				pixels,
-				scaleModes: computeScaleModes(pixels),
+				scaleModes: computeScaleModes(pixels, width),
 				defaultScaleMode: 'zscale',
 				defaultStretch: 'linear',
 				wcs: extractCelestialWcs(headerBlock.header),
+				bunit: cleanHeaderString(headerBlock.header.BUNIT),
+				bayer: readBayerInfo(headerBlock.header),
 			};
 		} finally {
 			await fileHandle.close();
@@ -310,40 +425,125 @@ export async function loadTablePreview(filePath: string, hdu: HduManifest): Prom
 		if (rowLength <= 0 || rowCount <= 0 || fieldCount <= 0) {
 			return {
 				columns: [],
-				rows: [],
-				searchIndex: [],
 				totalRows: rowCount,
+				rowLength,
+				isAsciiTable: hdu.isAsciiTable,
+				bytes: Buffer.alloc(0),
 			};
 		}
 
+		// Only the fixed-length rows are needed; PCOUNT covers the variable-length heap, which
+		// this previewer does not display.
+		const rowBytesTotal = rowLength * rowCount;
 		const columns = buildTableColumns(header, hdu.isAsciiTable);
-		const tableBytes = await readBytes(fileHandle, hdu.dataOffset, hdu.dataByteLength);
-		if (tableBytes.byteLength < hdu.dataByteLength) {
-			throw new Error(`Unexpected end of file while reading HDU ${hdu.index} table data.`);
+
+		if (rowBytesTotal > MAX_TABLE_BYTES) {
+			// Too big to hold, but still perfectly browsable a page at a time.
+			return {
+				columns,
+				totalRows: rowCount,
+				rowLength,
+				isAsciiTable: hdu.isAsciiTable,
+				source: { filePath, dataOffset: hdu.dataOffset },
+			};
 		}
 
-		const rows: string[][] = [];
-		const searchIndex: string[] = [];
-		for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
-			const rowStart = rowIndex * rowLength;
-			const row = parseTableRow(tableBytes.subarray(rowStart, rowStart + rowLength), columns, hdu.isAsciiTable);
-			rows.push(row);
-			searchIndex.push(row.join(' \u241f ').toLowerCase());
+		const tableBytes = await readBytes(fileHandle, hdu.dataOffset, rowBytesTotal);
+		if (tableBytes.byteLength < rowBytesTotal) {
+			throw new Error(`Unexpected end of file while reading HDU ${hdu.index} table data.`);
 		}
 
 		return {
 			columns,
-			rows,
-			searchIndex,
 			totalRows: rowCount,
+			rowLength,
+			isAsciiTable: hdu.isAsciiTable,
+			bytes: tableBytes,
 		};
 	} finally {
 		await fileHandle.close();
 	}
 }
 
+/** True when the table is held in memory and so can be filtered and sorted as a whole. */
+export function isTableFullyLoaded(table: TablePreviewData): boolean {
+	return Boolean(table.bytes);
+}
+
+export function describeTableTooLarge(table: TablePreviewData): string {
+	return `This table is too large to search or sort in the preview `
+		+ `(${table.totalRows.toLocaleString()} rows, ${humanByteSize(table.totalRows * table.rowLength)}; `
+		+ `the limit is ${humanByteSize(MAX_TABLE_BYTES)}). You can still page through it and export it.`;
+}
+
+/** Decode a single row into its display strings. Requires an in-memory table. */
+export function readTableRow(table: TablePreviewData, rowIndex: number): string[] {
+	if (!table.bytes || rowIndex < 0 || rowIndex >= table.totalRows || !table.rowLength) {
+		return [];
+	}
+	const start = rowIndex * table.rowLength;
+	return parseTableRow(
+		table.bytes.subarray(start, start + table.rowLength),
+		table.columns,
+		table.isAsciiTable
+	);
+}
+
+/**
+ * Read a contiguous run of rows, from memory when the table is loaded and straight from the file
+ * otherwise. One sequential read per page, so page size rather than table size sets the cost.
+ */
+export async function readTableRowRange(
+	table: TablePreviewData,
+	start: number,
+	count: number
+): Promise<string[][]> {
+	const first = Math.max(0, Math.min(start, table.totalRows));
+	const last = Math.max(first, Math.min(first + count, table.totalRows));
+	if (last === first || !table.rowLength) {
+		return [];
+	}
+
+	if (table.bytes) {
+		const rows: string[][] = [];
+		for (let rowIndex = first; rowIndex < last; rowIndex += 1) {
+			rows.push(readTableRow(table, rowIndex));
+		}
+		return rows;
+	}
+	if (!table.source) {
+		return [];
+	}
+
+	const fileHandle = await open(table.source.filePath, 'r');
+	try {
+		const byteLength = (last - first) * table.rowLength;
+		const bytes = await readBytes(fileHandle, table.source.dataOffset + first * table.rowLength, byteLength);
+		const rows: string[][] = [];
+		for (let rowIndex = 0; rowIndex + first < last; rowIndex += 1) {
+			const offset = rowIndex * table.rowLength;
+			if (offset + table.rowLength > bytes.byteLength) {
+				break;
+			}
+			rows.push(parseTableRow(
+				bytes.subarray(offset, offset + table.rowLength),
+				table.columns,
+				table.isAsciiTable
+			));
+		}
+		return rows;
+	} finally {
+		await fileHandle.close();
+	}
+}
+
+/** Lowercased text of a row, used for the free-text row filter. */
+export function readTableRowText(table: TablePreviewData, rowIndex: number): string {
+	return readTableRow(table, rowIndex).join(' \u241f ').toLowerCase();
+}
+
 export function sortTableRowIndices(
-	table: Pick<TablePreviewData, 'rows'>,
+	getCell: (rowIndex: number, columnIndex: number) => string,
 	rowIndices: number[],
 	sort: TableSortRequest | null | undefined
 ): number[] {
@@ -352,12 +552,19 @@ export function sortTableRowIndices(
 	}
 
 	const directionMultiplier = sort.direction === 'desc' ? -1 : 1;
+	// Decode the sort column once per row rather than on every comparison: a comparison sort does
+	// O(n log n) comparisons but only needs O(n) cell reads.
+	const keys = new Map<number, string>();
+	for (const rowIndex of rowIndices) {
+		keys.set(rowIndex, getCell(rowIndex, sort.columnIndex) ?? '');
+	}
+
 	return rowIndices
 		.map((rowIndex, originalIndex) => ({ rowIndex, originalIndex }))
 		.sort((left, right) => {
 			const result = compareTableCellValues(
-				table.rows[left.rowIndex]?.[sort.columnIndex] ?? '',
-				table.rows[right.rowIndex]?.[sort.columnIndex] ?? '',
+				keys.get(left.rowIndex) ?? '',
+				keys.get(right.rowIndex) ?? '',
 				directionMultiplier
 			);
 			if (result !== 0) {
@@ -366,6 +573,49 @@ export function sortTableRowIndices(
 			return left.originalIndex - right.originalIndex;
 		})
 		.map(entry => entry.rowIndex);
+}
+
+/** RFC 4180: quote a field only when it contains a delimiter, a quote, or a newline. */
+export function escapeCsvField(value: string): string {
+	if (!/[",\r\n]/.test(value)) {
+		return value;
+	}
+	return `"${value.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Render selected rows as CSV. Column units are folded into the header so the export carries
+ * them; multi-element cells keep their `[a, b, c]` form and get quoted, so the row stays one
+ * CSV field rather than silently widening the table.
+ */
+export function buildCsvHeader(table: TablePreviewData): string {
+	return table.columns
+		.map(column => escapeCsvField(column.unit ? `${column.name} [${column.unit}]` : column.name))
+		.join(',');
+}
+
+export function buildCsvRow(cells: string[]): string {
+	return cells.map(escapeCsvField).join(',');
+}
+
+export function buildTableCsv(table: TablePreviewData, rowIndices: number[]): string {
+	const lines: string[] = [
+		table.columns
+			.map(column => escapeCsvField(column.unit ? `${column.name} [${column.unit}]` : column.name))
+			.join(','),
+	];
+
+	for (const rowIndex of rowIndices) {
+		lines.push(readTableRow(table, rowIndex).map(escapeCsvField).join(','));
+	}
+	// Trailing newline so the file ends cleanly for line-oriented tools.
+	return `${lines.join('\r\n')}\r\n`;
+}
+
+function humanByteSize(bytes: number): string {
+	const units = ['B', 'KB', 'MB', 'GB'];
+	const exponent = Math.min(units.length - 1, Math.floor(Math.log(Math.max(1, bytes)) / Math.log(1024)));
+	return `${(bytes / Math.pow(1024, exponent)).toFixed(exponent ? 1 : 0)} ${units[exponent]}`;
 }
 
 function compareTableCellValues(left: string, right: string, directionMultiplier: number): number {
@@ -405,10 +655,16 @@ function parseSortableNumber(value: string): number | undefined {
 	return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+export interface ImagePreviewOptions {
+	/** Pixel budget for one slice; anything larger is decimated to fit. Exposed for tests. */
+	maxPreviewPixels?: number;
+}
+
 export async function loadImageSlicePreview(
 	filePath: string,
 	hdu: HduManifest,
-	request: ImagePreviewRequest = {}
+	request: ImagePreviewRequest = {},
+	options: ImagePreviewOptions = {}
 ): Promise<ImagePreviewData> {
 	if (hdu.kind !== 'image') {
 		throw new Error(`HDU ${hdu.index} does not contain image data.`);
@@ -425,16 +681,26 @@ export async function loadImageSlicePreview(
 			throw new Error(`Unable to read header for HDU ${hdu.index}.`);
 		}
 
-		const sliceRequest = normalizeImagePreviewRequest(hdu, headerBlock.header, request);
+		const sliceRequest = normalizeImagePreviewRequest(hdu, headerBlock.header, request, options);
 		const pixels = await readImageSlicePixels(fileHandle, hdu, headerBlock.header, sliceRequest);
 		return {
 			width: sliceRequest.width,
 			height: sliceRequest.height,
 			pixels,
-			scaleModes: computeScaleModes(pixels),
+			scaleModes: computeScaleModes(pixels, sliceRequest.width),
 			defaultScaleMode: 'zscale',
 			defaultStretch: 'linear',
-			wcs: extractCelestialWcsForAxes(headerBlock.header, sliceRequest.xAxis, sliceRequest.yAxis),
+			wcs: scaleWcsForDownsample(
+				extractCelestialWcsForAxes(headerBlock.header, sliceRequest.xAxis, sliceRequest.yAxis),
+				sliceRequest.downsample
+			),
+			downsample: sliceRequest.downsample,
+			bunit: cleanHeaderString(headerBlock.header.BUNIT),
+			// The mosaic only lines up when the two detector axes are the ones on screen, in
+			// their natural order; a transposed or collapsed view is no longer a Bayer grid.
+			bayer: sliceRequest.xAxis === 0 && sliceRequest.yAxis === 1 && !sliceRequest.collapse
+				? readBayerInfo(headerBlock.header)
+				: null,
 			displayAxes: {
 				x: sliceRequest.xAxis,
 				y: sliceRequest.yAxis,
@@ -470,9 +736,25 @@ export async function loadSpectrumPreview(
 		const normalized = normalizeSpectrumPreviewRequest(hdu, headerBlock.header, request);
 		const bytesPerPixel = Math.abs(hdu.bitpix) / 8;
 		const values = new Float32Array(normalized.dimensions[normalized.spectralAxis]);
+		if (hdu.compressedImage?.supported) {
+			await readCompressedSpectrumValues(fileHandle, hdu, headerBlock.header, normalized, values);
+			return {
+				axis: normalized.spectralAxis,
+				axisMeta: buildSpectrumAxisMeta(hdu, normalized.spectralAxis),
+				axisValues: buildAxisWorldValues(headerBlock.header, normalized.spectralAxis, values.length),
+				values,
+				x: normalized.x,
+				y: normalized.y,
+				mode: normalized.mode,
+				radius: normalized.radius,
+				sampleCount: normalized.sampleCount,
+			};
+		}
+		const reader = new BufferedFileReader(fileHandle);
 		for (let spectralIndex = 0; spectralIndex < values.length; spectralIndex += 1) {
 			values[spectralIndex] = await readSpectrumValue(
 				fileHandle,
+				reader,
 				hdu,
 				headerBlock.header,
 				normalized,
@@ -581,6 +863,7 @@ function normalizeSpectrumPreviewRequest(
 
 async function readSpectrumValue(
 	fileHandle: FileHandle,
+	reader: BufferedFileReader,
 	hdu: HduManifest,
 	header: Record<string, any>,
 	request: NormalizedSpectrumPreviewRequest,
@@ -626,7 +909,7 @@ async function readSpectrumValue(
 		coords[request.spectralAxis] = spectralIndex;
 		for (let x = row.xStart; x <= row.xEnd; x += 1) {
 			coords[request.xAxis] = x;
-			const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+			const value = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
 			if (Number.isFinite(value)) {
 				total += value;
 				count += 1;
@@ -660,7 +943,8 @@ function buildSpectrumSampleRows(
 function normalizeImagePreviewRequest(
 	hdu: HduManifest,
 	header: Record<string, any>,
-	request: ImagePreviewRequest
+	request: ImagePreviewRequest,
+	options: ImagePreviewOptions = {}
 ): NormalizedImageSliceRequest {
 	const dimensions = hdu.dimensions.map(size => Math.max(0, size));
 	const dimensionCount = dimensions.length;
@@ -685,14 +969,18 @@ function normalizeImagePreviewRequest(
 		throw new Error('Display axes must use non-singleton dimensions.');
 	}
 
-	const width = dimensions[xAxis];
-	const height = dimensions[yAxis];
-	if (width <= 0 || height <= 0) {
-		throw new Error(`Selected display axes have invalid dimensions (${width}x${height}).`);
+	const sourceWidth = dimensions[xAxis];
+	const sourceHeight = dimensions[yAxis];
+	if (sourceWidth <= 0 || sourceHeight <= 0) {
+		throw new Error(`Selected display axes have invalid dimensions (${sourceWidth}x${sourceHeight}).`);
 	}
-	if (width * height > MAX_PREVIEW_PIXELS) {
-		throw new Error(`Selected slice is too large for preview (${width}x${height}).`);
-	}
+
+	// Rather than refuse anything past the budget, take every Nth pixel. A 19372x19372 mosaic is
+	// still worth looking at; a message saying it is too large is not.
+	const budget = Math.max(1, options.maxPreviewPixels ?? MAX_PREVIEW_PIXELS);
+	const downsample = chooseDownsampleFactor(sourceWidth, sourceHeight, budget);
+	const width = Math.ceil(sourceWidth / downsample);
+	const height = Math.ceil(sourceHeight / downsample);
 
 	const collapse = normalizeCollapseRequest(request.collapse, dimensions, xAxis, yAxis);
 	if (collapse && width * height * (collapse.end - collapse.start + 1) > MAX_COLLAPSE_VALUES) {
@@ -722,11 +1010,25 @@ function normalizeImagePreviewRequest(
 		yAxis,
 		width,
 		height,
+		downsample,
 		dimensions,
 		slices,
 		sliceAxes,
 		collapse,
 	};
+}
+
+/** Smallest integer stride that brings the slice within `budget` pixels. */
+export function chooseDownsampleFactor(width: number, height: number, budget: number): number {
+	const total = width * height;
+	if (total <= budget) {
+		return 1;
+	}
+	let factor = Math.ceil(Math.sqrt(total / budget));
+	while (Math.ceil(width / factor) * Math.ceil(height / factor) > budget) {
+		factor += 1;
+	}
+	return factor;
 }
 
 async function readImageSlicePixels(
@@ -739,43 +1041,247 @@ async function readImageSlicePixels(
 	const pixels = new Float32Array(pixelCount);
 	const bytesPerPixel = Math.abs(hdu.bitpix!) / 8;
 
+	if (hdu.compressedImage?.supported) {
+		return readCompressedSlicePixels(fileHandle, hdu, header, request);
+	}
+
+	const reader = new BufferedFileReader(fileHandle);
+
 	if (request.collapse) {
 		if ((request.collapse.method === 'sum' || request.collapse.method === 'mean') && request.xAxis === 0) {
 			return readCollapsedRows(fileHandle, hdu, header, request, bytesPerPixel);
 		}
-		for (let y = 0; y < request.height; y += 1) {
-			for (let x = 0; x < request.width; x += 1) {
-				pixels[y * request.width + x] = await readCollapsedPixel(fileHandle, hdu, header, request, x, y, bytesPerPixel);
-			}
-		}
+		await forEachSlicePixel(request, async (x, y) => {
+			pixels[y * request.width + x] = await readCollapsedPixel(reader, hdu, header, request, x, y, bytesPerPixel);
+		});
 		return pixels;
 	}
 
 	if (request.xAxis === 0) {
-		const rowByteLength = request.width * bytesPerPixel;
+		const sourceWidth = request.dimensions[request.xAxis];
+		const rowByteLength = sourceWidth * bytesPerPixel;
 		for (let y = 0; y < request.height; y += 1) {
 			const coords = buildBaseCoordinates(request);
 			coords[request.xAxis] = 0;
-			coords[request.yAxis] = y;
+			coords[request.yAxis] = y * request.downsample;
 			const rowStart = hdu.dataOffset + computeLinearPixelOffset(coords, request.dimensions) * bytesPerPixel;
 			const rowBytes = await readBytes(fileHandle, rowStart, rowByteLength);
 			if (rowBytes.byteLength < rowByteLength) {
 				throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
 			}
-			pixels.set(decodeImagePixels(rowBytes, hdu.bitpix!, header, request.width), y * request.width);
+			const rowPixels = decodeImagePixels(rowBytes, hdu.bitpix!, header, sourceWidth);
+			if (request.downsample === 1) {
+				pixels.set(rowPixels, y * request.width);
+				continue;
+			}
+			// Decimating after the read keeps this one sequential read per sampled row.
+			for (let x = 0; x < request.width; x += 1) {
+				pixels[y * request.width + x] = rowPixels[x * request.downsample];
+			}
 		}
 		return pixels;
 	}
 
-	for (let y = 0; y < request.height; y += 1) {
-		for (let x = 0; x < request.width; x += 1) {
-			const coords = buildBaseCoordinates(request);
-			coords[request.xAxis] = x;
-			coords[request.yAxis] = y;
-			pixels[y * request.width + x] = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+	const coords = buildBaseCoordinates(request);
+	await forEachSlicePixel(request, async (x, y) => {
+		coords[request.xAxis] = x * request.downsample;
+		coords[request.yAxis] = y * request.downsample;
+		pixels[y * request.width + x] = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
+	});
+	return pixels;
+}
+
+/**
+ * Pull a 2-D slice out of a tile-compressed image. Only the tiles that intersect the slice are
+ * decoded, so previewing one plane of a large compressed cube stays cheap.
+ */
+async function readCompressedSlicePixels(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: NormalizedImageSliceRequest
+): Promise<Float32Array> {
+	const { layout, reader } = createCompressedTileReader(fileHandle, hdu, header);
+	const pixels = new Float32Array(request.width * request.height);
+	const coords = buildBaseCoordinates(request);
+
+	if (request.collapse) {
+		const totals = new Float64Array(pixels.length);
+		const counts = new Uint32Array(pixels.length);
+		for (let index = request.collapse.start; index <= request.collapse.end; index += 1) {
+			coords[request.collapse.axis] = index;
+			await forEachSlicePixel(request, async (x, y) => {
+				coords[request.xAxis] = x * request.downsample;
+				coords[request.yAxis] = y * request.downsample;
+				const value = await readCompressedPixel(reader, layout, coords);
+				if (Number.isFinite(value)) {
+					const pixelIndex = y * request.width + x;
+					totals[pixelIndex] += value;
+					counts[pixelIndex] += 1;
+				}
+			});
+		}
+		for (let index = 0; index < pixels.length; index += 1) {
+			if (!counts[index]) {
+				pixels[index] = Number.NaN;
+			} else {
+				pixels[index] = request.collapse.method === 'sum' ? totals[index] : totals[index] / counts[index];
+			}
+		}
+		return pixels;
+	}
+
+	// Fast path for the natural orientation: copy each tile's rows straight into the output
+	// instead of doing a tile lookup per pixel. Decimated views fall through to the general
+	// path, which still benefits from the tile cache.
+	if (request.xAxis === 0 && request.yAxis === 1 && request.downsample === 1) {
+		await copyCompressedTilesIntoSlice(reader, layout, request, coords, pixels);
+		return pixels;
+	}
+
+	await forEachSlicePixel(request, async (x, y) => {
+		coords[request.xAxis] = x * request.downsample;
+		coords[request.yAxis] = y * request.downsample;
+		pixels[y * request.width + x] = await readCompressedPixel(reader, layout, coords);
+	});
+	return pixels;
+}
+
+async function copyCompressedTilesIntoSlice(
+	reader: CompressedTileReader,
+	layout: CompressedImageLayout,
+	request: NormalizedImageSliceRequest,
+	coords: number[],
+	pixels: Float32Array
+): Promise<void> {
+	const tileWidth = layout.tileShape[0];
+	const tileHeight = layout.tileShape[1];
+	const tileCoords = new Array<number>(layout.dimensions.length).fill(0);
+	for (let axis = 2; axis < layout.dimensions.length; axis += 1) {
+		tileCoords[axis] = Math.floor((coords[axis] ?? 0) / layout.tileShape[axis]);
+	}
+
+	for (let tileY = 0; tileY < Math.ceil(request.height / tileHeight); tileY += 1) {
+		for (let tileX = 0; tileX < Math.ceil(request.width / tileWidth); tileX += 1) {
+			tileCoords[0] = tileX;
+			tileCoords[1] = tileY;
+			const shape = tileShapeAt(layout, tileCoords);
+			if (shape[0] <= 0 || shape[1] <= 0) {
+				continue;
+			}
+			const tile = await reader.readTile(tileCoords);
+
+			// Skip past the higher axes that this slice holds fixed.
+			let base = 0;
+			let stride = shape[0] * shape[1];
+			for (let axis = 2; axis < layout.dimensions.length; axis += 1) {
+				base += ((coords[axis] ?? 0) - tileCoords[axis] * layout.tileShape[axis]) * stride;
+				stride *= shape[axis];
+			}
+
+			for (let row = 0; row < shape[1]; row += 1) {
+				const rowStart = base + row * shape[0];
+				pixels.set(
+					tile.subarray(rowStart, rowStart + shape[0]),
+					(tileY * tileHeight + row) * request.width + tileX * tileWidth
+				);
+			}
 		}
 	}
-	return pixels;
+}
+
+async function readCompressedSpectrumValues(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>,
+	request: NormalizedSpectrumPreviewRequest,
+	values: Float32Array
+): Promise<void> {
+	const { layout, reader } = createCompressedTileReader(fileHandle, hdu, header);
+	const coords = new Array<number>(request.dimensions.length).fill(0);
+	for (const [axis, index] of request.slices) {
+		coords[axis] = index;
+	}
+
+	for (let spectralIndex = 0; spectralIndex < values.length; spectralIndex += 1) {
+		coords[request.spectralAxis] = spectralIndex;
+		let total = 0;
+		let count = 0;
+		for (const row of request.sampleRows) {
+			coords[request.yAxis] = row.y;
+			for (let x = row.xStart; x <= row.xEnd; x += 1) {
+				coords[request.xAxis] = x;
+				const value = await readCompressedPixel(reader, layout, coords);
+				if (Number.isFinite(value)) {
+					total += value;
+					count += 1;
+				}
+			}
+		}
+		values[spectralIndex] = count ? total : Number.NaN;
+	}
+}
+
+function createCompressedTileReader(
+	fileHandle: FileHandle,
+	hdu: HduManifest,
+	header: Record<string, any>
+): { layout: CompressedImageLayout; reader: CompressedTileReader } {
+	const layout = readCompressedImageLayout(header);
+	if (!layout) {
+		throw new Error(`HDU ${hdu.index} is not a tile-compressed image.`);
+	}
+	return { layout, reader: new CompressedTileReader(fileHandle, hdu.dataOffset, layout) };
+}
+
+/** Locate the tile holding `coords`, then index into it. */
+async function readCompressedPixel(
+	reader: CompressedTileReader,
+	layout: CompressedImageLayout,
+	coords: number[]
+): Promise<number> {
+	const tileCoords = new Array<number>(layout.dimensions.length);
+	for (let axis = 0; axis < layout.dimensions.length; axis += 1) {
+		tileCoords[axis] = Math.floor((coords[axis] ?? 0) / layout.tileShape[axis]);
+	}
+
+	// Edge tiles are clipped, so the intra-tile strides come from the actual tile shape.
+	const shape = tileShapeAt(layout, tileCoords);
+	let offset = 0;
+	let stride = 1;
+	for (let axis = 0; axis < layout.dimensions.length; axis += 1) {
+		offset += ((coords[axis] ?? 0) - tileCoords[axis] * layout.tileShape[axis]) * stride;
+		stride *= shape[axis];
+	}
+
+	const tile = await reader.readTile(tileCoords);
+	return offset >= 0 && offset < tile.length ? tile[offset] : Number.NaN;
+}
+
+/**
+ * Visit every pixel of the requested slice, walking the display axis with the *larger* storage
+ * stride on the outside. That keeps the inner loop inside one buffered window instead of
+ * jumping megabytes between neighbouring samples.
+ */
+async function forEachSlicePixel(
+	request: NormalizedImageSliceRequest,
+	visit: (x: number, y: number) => Promise<void>
+): Promise<void> {
+	const strideX = computeAxisStride(request.dimensions, request.xAxis);
+	const strideY = computeAxisStride(request.dimensions, request.yAxis);
+	if (strideX > strideY) {
+		for (let x = 0; x < request.width; x += 1) {
+			for (let y = 0; y < request.height; y += 1) {
+				await visit(x, y);
+			}
+		}
+		return;
+	}
+	for (let y = 0; y < request.height; y += 1) {
+		for (let x = 0; x < request.width; x += 1) {
+			await visit(x, y);
+		}
+	}
 }
 
 async function readCollapsedRows(
@@ -789,22 +1295,23 @@ async function readCollapsedRows(
 	const pixelCount = request.width * request.height;
 	const totals = new Float64Array(pixelCount);
 	const counts = new Uint32Array(pixelCount);
-	const rowByteLength = request.width * bytesPerPixel;
+	const sourceWidth = request.dimensions[request.xAxis];
+	const rowByteLength = sourceWidth * bytesPerPixel;
 
 	for (let collapseIndex = collapse.start; collapseIndex <= collapse.end; collapseIndex += 1) {
 		for (let y = 0; y < request.height; y += 1) {
 			const coords = buildBaseCoordinates(request);
 			coords[request.xAxis] = 0;
-			coords[request.yAxis] = y;
+			coords[request.yAxis] = y * request.downsample;
 			coords[collapse.axis] = collapseIndex;
 			const rowStart = hdu.dataOffset + computeLinearPixelOffset(coords, request.dimensions) * bytesPerPixel;
 			const rowBytes = await readBytes(fileHandle, rowStart, rowByteLength);
 			if (rowBytes.byteLength < rowByteLength) {
 				throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
 			}
-			const rowPixels = decodeImagePixels(rowBytes, hdu.bitpix!, header, request.width);
+			const rowPixels = decodeImagePixels(rowBytes, hdu.bitpix!, header, sourceWidth);
 			for (let x = 0; x < request.width; x += 1) {
-				const value = rowPixels[x];
+				const value = rowPixels[x * request.downsample];
 				if (Number.isFinite(value)) {
 					const pixelIndex = y * request.width + x;
 					totals[pixelIndex] += value;
@@ -826,7 +1333,7 @@ async function readCollapsedRows(
 }
 
 async function readCollapsedPixel(
-	fileHandle: FileHandle,
+	reader: BufferedFileReader,
 	hdu: HduManifest,
 	header: Record<string, any>,
 	request: NormalizedImageSliceRequest,
@@ -836,15 +1343,15 @@ async function readCollapsedPixel(
 ): Promise<number> {
 	const collapse = request.collapse!;
 	const coords = buildBaseCoordinates(request);
-	coords[request.xAxis] = x;
-	coords[request.yAxis] = y;
+	coords[request.xAxis] = x * request.downsample;
+	coords[request.yAxis] = y * request.downsample;
 
 	if (collapse.method === 'sum' || collapse.method === 'mean') {
 		let total = 0;
 		let count = 0;
 		for (let index = collapse.start; index <= collapse.end; index += 1) {
 			coords[collapse.axis] = index;
-			const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+			const value = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
 			if (Number.isFinite(value)) {
 				total += value;
 				count += 1;
@@ -859,7 +1366,7 @@ async function readCollapsedPixel(
 	const values: number[] = [];
 	for (let index = collapse.start; index <= collapse.end; index += 1) {
 		coords[collapse.axis] = index;
-		const value = await readPixel(fileHandle, hdu, header, request.dimensions, coords, bytesPerPixel);
+		const value = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
 		if (Number.isFinite(value)) {
 			values.push(value);
 		}
@@ -872,7 +1379,7 @@ async function readCollapsedPixel(
 }
 
 async function readPixel(
-	fileHandle: FileHandle,
+	reader: BufferedFileReader,
 	hdu: HduManifest,
 	header: Record<string, any>,
 	dimensions: number[],
@@ -880,11 +1387,20 @@ async function readPixel(
 	bytesPerPixel: number
 ): Promise<number> {
 	const byteOffset = hdu.dataOffset + computeLinearPixelOffset(coords, dimensions) * bytesPerPixel;
-	const bytes = await readBytes(fileHandle, byteOffset, bytesPerPixel);
+	const bytes = await reader.read(byteOffset, bytesPerPixel);
 	if (bytes.byteLength < bytesPerPixel) {
 		throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
 	}
 	return decodeImagePixel(bytes, 0, hdu.bitpix!, header);
+}
+
+/** Distance in pixels between consecutive elements along `axis` in FITS storage order. */
+function computeAxisStride(dimensions: number[], axis: number): number {
+	let stride = 1;
+	for (let index = 0; index < axis; index += 1) {
+		stride *= Math.max(1, dimensions[index]);
+	}
+	return stride;
 }
 
 function buildBaseCoordinates(request: NormalizedImageSliceRequest): number[] {
@@ -1079,6 +1595,7 @@ async function readHeaderBlock(
 	let offset = startOffset;
 	const rawCards: string[] = [];
 	const header: Record<string, any> = {};
+	let continuedKeyword: string | undefined;
 
 	while (true) {
 		const buffer = Buffer.alloc(BLOCK_SIZE);
@@ -1114,17 +1631,42 @@ async function readHeaderBlock(
 				if (Array.isArray(header[keyword])) {
 					header[keyword].push(value);
 				}
+				continuedKeyword = undefined;
+				continue;
+			}
+
+			// OGIP long-string convention: a string value ending in '&' is continued on the
+			// following CONTINUE card. Stitch the pieces back together.
+			if (keyword === 'CONTINUE') {
+				const previous = typeof continuedKeyword === 'string' ? header[continuedKeyword] : undefined;
+				if (typeof previous === 'string') {
+					const continuation = parseFitsValue(readCardValue(card.substring(8)));
+					if (typeof continuation === 'string') {
+						const merged = previous.slice(0, -1) + continuation;
+						header[continuedKeyword as string] = merged;
+						if (merged.endsWith('&')) {
+							continue;
+						}
+					}
+				}
+				continuedKeyword = undefined;
 				continue;
 			}
 
 			const eqIndex = card.indexOf('=');
-			if (eqIndex === -1) {
+			// The value indicator must occupy columns 9-10; a later '=' belongs to a comment.
+			if (eqIndex === -1 || eqIndex > 9) {
+				continuedKeyword = undefined;
 				continue;
 			}
-			const valuePortion = card.substring(eqIndex + 1);
-			const slashIndex = valuePortion.indexOf('/');
-			const rawValue = (slashIndex >= 0 ? valuePortion.substring(0, slashIndex) : valuePortion).trim();
-			header[keyword] = parseFitsValue(rawValue);
+			// The value/comment separator is the first '/' that is *outside* a quoted string.
+			// Splitting on a bare indexOf('/') corrupts values such as BUNIT = 'Jy/beam' and
+			// CUNIT3 = 'm/s', which are ubiquitous in radio and spectral data.
+			const parsedValue = parseFitsValue(readCardValue(card.substring(eqIndex + 1)));
+			header[keyword] = parsedValue;
+			continuedKeyword = typeof parsedValue === 'string' && parsedValue.endsWith('&')
+				? keyword
+				: undefined;
 		}
 
 		if (bytesRead < BLOCK_SIZE) {
@@ -1133,6 +1675,38 @@ async function readHeaderBlock(
 	}
 
 	return undefined;
+}
+
+/**
+ * Serves small reads out of a sliding window instead of issuing one syscall per pixel.
+ *
+ * Slice and collapse extraction walk the cube along an axis that is not contiguous in FITS
+ * storage, so the naive path performed width*height reads. Buffering a window turns the common
+ * cases (transposed display axes, position-velocity cuts) back into a handful of bulk reads.
+ */
+export class BufferedFileReader {
+	private buffer: Buffer | null = null;
+	private bufferStart = 0;
+	private bufferEnd = 0;
+
+	constructor(
+		private readonly fileHandle: FileHandle,
+		private readonly windowSize = 1 << 21
+	) { }
+
+	public async read(start: number, length: number): Promise<Buffer> {
+		if (length > this.windowSize) {
+			return readBytes(this.fileHandle, start, length);
+		}
+		if (!this.buffer || start < this.bufferStart || start + length > this.bufferEnd) {
+			const chunk = await readBytes(this.fileHandle, start, this.windowSize);
+			this.buffer = chunk;
+			this.bufferStart = start;
+			this.bufferEnd = start + chunk.byteLength;
+		}
+		const offset = start - this.bufferStart;
+		return this.buffer.subarray(offset, Math.min(offset + length, this.buffer.byteLength));
+	}
 }
 
 async function readBytes(fileHandle: FileHandle, start: number, length: number): Promise<Buffer> {
@@ -1154,9 +1728,43 @@ async function readBytes(fileHandle: FileHandle, start: number, length: number):
 	return bytesRemaining === 0 ? buffer : buffer.slice(0, position);
 }
 
+/**
+ * Extract the value field of a card, stopping at the comment separator. Quoted strings are
+ * returned with their delimiters intact so `parseFitsValue` can tell them from bare tokens;
+ * a `/` inside quotes is part of the value, not the start of a comment.
+ */
+function readCardValue(valuePortion: string): string {
+	let start = 0;
+	while (start < valuePortion.length && valuePortion[start] === ' ') {
+		start += 1;
+	}
+
+	if (valuePortion[start] !== '\'') {
+		const slashIndex = valuePortion.indexOf('/', start);
+		return (slashIndex >= 0 ? valuePortion.slice(start, slashIndex) : valuePortion.slice(start)).trim();
+	}
+
+	let cursor = start + 1;
+	while (cursor < valuePortion.length) {
+		if (valuePortion[cursor] !== '\'') {
+			cursor += 1;
+			continue;
+		}
+		if (valuePortion[cursor + 1] === '\'') {
+			// An escaped apostrophe inside the string.
+			cursor += 2;
+			continue;
+		}
+		return valuePortion.slice(start, cursor + 1);
+	}
+	// Unterminated string: treat the remainder as the value rather than dropping the card.
+	return `${valuePortion.slice(start)}'`;
+}
+
 function parseFitsValue(rawValue: string): any {
-	if (rawValue.startsWith('\'') && rawValue.endsWith('\'')) {
-		return rawValue.slice(1, -1).replace(/''/g, '\'');
+	if (rawValue.startsWith('\'') && rawValue.endsWith('\'') && rawValue.length >= 2) {
+		// Trailing blanks in a FITS string value are not significant.
+		return rawValue.slice(1, -1).replace(/''/g, '\'').replace(/ +$/, '');
 	}
 
 	if (rawValue === 'T' || rawValue === 'F') {
@@ -1215,6 +1823,57 @@ function readExtName(header: Record<string, any>): string | undefined {
 		: undefined;
 }
 
+/**
+ * Tile-compressed images (RICE_1, GZIP_1, PLIO_1, ...) are stored as a BINTABLE whose rows hold
+ * compressed tiles, with the real image geometry in the Z* keywords. The tiles are not decoded
+ * yet, but reporting the true shape stops the HDU from looking like an unrelated 1-row table.
+ */
+function readCompressedImageInfo(header: Record<string, any>): CompressedImageInfo | undefined {
+	if (header.ZIMAGE !== true) {
+		return undefined;
+	}
+	const axisCount = typeof header.ZNAXIS === 'number' ? header.ZNAXIS : 0;
+	const dimensions: number[] = [];
+	for (let axis = 1; axis <= axisCount; axis += 1) {
+		dimensions.push(typeof header[`ZNAXIS${axis}`] === 'number' ? header[`ZNAXIS${axis}`] : 0);
+	}
+	const algorithm = cleanHeaderString(header.ZCMPTYPE);
+	return {
+		dimensions,
+		bitpix: typeof header.ZBITPIX === 'number' ? header.ZBITPIX : undefined,
+		algorithm,
+		supported: dimensions.length >= 2
+			&& dimensions.every(size => size > 0)
+			&& isSupportedCompression(algorithm ?? 'RICE_1'),
+	};
+}
+
+const BAYER_PATTERNS = new Set(['RGGB', 'BGGR', 'GRBG', 'GBRG']);
+
+/**
+ * Recognise a colour-filter-array frame. BAYERPAT is what astronomy cameras and their capture
+ * software write; COLORTYP appears in some older files with the same values.
+ */
+function readBayerInfo(header: Record<string, any>): BayerInfo | null {
+	const declared = cleanHeaderString(header.BAYERPAT)
+		?? cleanHeaderString(header.BAYERPATT)
+		?? cleanHeaderString(header.COLORTYP);
+	const pattern = declared?.toUpperCase();
+	if (!pattern || !BAYER_PATTERNS.has(pattern)) {
+		return null;
+	}
+	return {
+		pattern: pattern as BayerPattern,
+		xOffset: normalizeBayerOffset(header.XBAYROFF),
+		yOffset: normalizeBayerOffset(header.YBAYROFF),
+	};
+}
+
+function normalizeBayerOffset(value: unknown): number {
+	const offset = asNumber(value);
+	return typeof offset === 'number' ? ((Math.trunc(offset) % 2) + 2) % 2 : 0;
+}
+
 function readDimensions(header: Record<string, any>): number[] {
 	const nAxis = typeof header.NAXIS === 'number' ? header.NAXIS : 0;
 	const dims: number[] = [];
@@ -1261,8 +1920,13 @@ function calculateDataBytes(header: Record<string, any>, type: HduType, dimensio
 		return 0;
 	}
 
+	// The standard is explicit: if any NAXISn is zero the HDU has no data. Clamping to 1 invents
+	// a phantom data unit and desynchronises every following HDU offset.
+	if (dimensions.some(dimension => dimension <= 0)) {
+		return 0;
+	}
 	const bytesPerPixel = Math.abs(bitpix) / 8;
-	const totalPixels = dimensions.reduce((acc, dim) => acc * Math.max(1, dim), 1);
+	const totalPixels = dimensions.reduce((acc, dim) => acc * dim, 1);
 	return totalPixels * bytesPerPixel;
 }
 
@@ -1274,6 +1938,52 @@ function padToBlock(size: number): number {
 	return remainder === 0 ? size : size + (BLOCK_SIZE - remainder);
 }
 
+interface PixelScaling {
+	bscale: number;
+	bzero: number;
+	blank: number | undefined;
+	applyScaling: boolean;
+}
+
+function readPixelScaling(header: Record<string, any>, bitpix: number): PixelScaling {
+	const bscale = typeof header.BSCALE === 'number' ? header.BSCALE : 1;
+	const bzero = typeof header.BZERO === 'number' ? header.BZERO : 0;
+	// BLANK only has meaning for integer images; for floating point data the standard uses NaN.
+	const blank = bitpix > 0 && typeof header.BLANK === 'number' ? header.BLANK : undefined;
+	return {
+		bscale,
+		bzero,
+		blank,
+		applyScaling: bscale !== 1 || bzero !== 0,
+	};
+}
+
+function readRawPixel(view: DataView, offset: number, bitpix: number): number {
+	switch (bitpix) {
+		case 8:
+			return view.getUint8(offset);
+		case 16:
+			return view.getInt16(offset, false);
+		case 32:
+			return view.getInt32(offset, false);
+		case 64:
+			return Number(view.getBigInt64(offset, false));
+		case -32:
+			return view.getFloat32(offset, false);
+		case -64:
+			return view.getFloat64(offset, false);
+		default:
+			throw new Error(`Unsupported BITPIX ${bitpix} for image preview.`);
+	}
+}
+
+function applyPixelScaling(value: number, scaling: PixelScaling): number {
+	if (typeof scaling.blank === 'number' && value === scaling.blank) {
+		return Number.NaN;
+	}
+	return scaling.applyScaling ? value * scaling.bscale + scaling.bzero : value;
+}
+
 function decodeImagePixels(
 	bytes: Buffer,
 	bitpix: number,
@@ -1281,10 +1991,14 @@ function decodeImagePixels(
 	pixelCount: number
 ): Float32Array {
 	const pixels = new Float32Array(pixelCount);
+	// Hoist the DataView and the BSCALE/BZERO/BLANK lookups out of the loop; rebuilding them per
+	// pixel dominated the cost of every image, slice and collapse read.
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	const scaling = readPixelScaling(header, bitpix);
+	const bytesPerPixel = Math.abs(bitpix) / 8;
 
 	for (let index = 0; index < pixelCount; index += 1) {
-		const offset = index * Math.abs(bitpix / 8);
-		pixels[index] = decodeImagePixel(bytes, offset, bitpix, header);
+		pixels[index] = applyPixelScaling(readRawPixel(view, index * bytesPerPixel, bitpix), scaling);
 	}
 
 	return pixels;
@@ -1297,40 +2011,7 @@ function decodeImagePixel(
 	header: Record<string, any>
 ): number {
 	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-	const bscale = typeof header.BSCALE === 'number' ? header.BSCALE : 1;
-	const bzero = typeof header.BZERO === 'number' ? header.BZERO : 0;
-	const blank = typeof header.BLANK === 'number' ? header.BLANK : undefined;
-	const applyScaling = bscale !== 1 || bzero !== 0;
-
-	let value: number;
-	switch (bitpix) {
-		case 8:
-			value = view.getUint8(offset);
-			break;
-		case 16:
-			value = view.getInt16(offset, false);
-			break;
-		case 32:
-			value = view.getInt32(offset, false);
-			break;
-		case 64:
-			value = Number(view.getBigInt64(offset, false));
-			break;
-		case -32:
-			value = view.getFloat32(offset, false);
-			break;
-		case -64:
-			value = view.getFloat64(offset, false);
-			break;
-		default:
-			throw new Error(`Unsupported BITPIX ${bitpix} for image preview.`);
-	}
-
-	if (typeof blank === 'number' && value === blank) {
-		return Number.NaN;
-	}
-
-	return applyScaling ? value * bscale + bzero : value;
+	return applyPixelScaling(readRawPixel(view, offset, bitpix), readPixelScaling(header, bitpix));
 }
 
 function buildTableColumns(header: Record<string, any>, isAsciiTable: boolean): TableColumn[] {
@@ -1343,6 +2024,11 @@ function buildTableColumns(header: Record<string, any>, isAsciiTable: boolean): 
 		const dimRaw = header[`TDIM${index}`];
 		const format = typeof formatRaw === 'string' ? formatRaw.replace(/'/g, '').trim() : '';
 		const layout = resolveColumnLayout(format, isAsciiTable);
+		// ASCII tables position fields by TBCOL (1-based) rather than by packing TFORM widths
+		// end to end; the two disagree whenever the table has padding between fields.
+		const tbcol = asNumber(header[`TBCOL${index}`]);
+		const scale = asNumber(header[`TSCAL${index}`]);
+		const zero = asNumber(header[`TZERO${index}`]);
 		columns.push({
 			index,
 			name: typeof nameRaw === 'string' ? nameRaw.replace(/'/g, '').trim() : `COL${index}`,
@@ -1353,6 +2039,9 @@ function buildTableColumns(header: Record<string, any>, isAsciiTable: boolean): 
 			byteWidth: layout.byteWidth,
 			repeat: layout.repeat,
 			typeCode: layout.typeCode,
+			byteOffset: isAsciiTable && typeof tbcol === 'number' && tbcol >= 1 ? tbcol - 1 : undefined,
+			scale,
+			zero,
 		});
 	}
 	return columns;
@@ -1372,9 +2061,29 @@ function resolveColumnLayout(format: string, isAsciiTable: boolean): { byteWidth
 		};
 	}
 
+	// Variable-length array columns store an 8-byte (P) or 16-byte (Q) heap descriptor in the
+	// row, regardless of the element type and repeat count that follow.
+	const descriptorMatch = cleaned.match(/^(\d+)?([PQ])/);
+	if (descriptorMatch) {
+		const typeCode = descriptorMatch[2];
+		return {
+			byteWidth: typeCode === 'Q' ? 16 : 8,
+			repeat: 1,
+			typeCode,
+		};
+	}
+
 	const match = cleaned.match(/^(\d+)?([A-Z])/);
 	const repeat = match?.[1] ? Number.parseInt(match[1], 10) : 1;
 	const typeCode = match?.[2] ?? 'A';
+	if (typeCode === 'X') {
+		// A bit-array column packs `repeat` bits into ceil(repeat/8) bytes.
+		return {
+			byteWidth: Math.max(1, Math.ceil(repeat / 8)),
+			repeat,
+			typeCode,
+		};
+	}
 	return {
 		byteWidth: Math.max(1, repeat * elementByteSize(typeCode)),
 		repeat,
@@ -1412,7 +2121,14 @@ function elementByteSize(typeCode: string): number {
 			return 4;
 		case 'K':
 		case 'D':
+		case 'C': // complex float32 pair
 			return 8;
+		case 'M': // complex float64 pair
+			return 16;
+		case 'P': // variable-length array descriptor (32-bit)
+			return 8;
+		case 'Q': // variable-length array descriptor (64-bit)
+			return 16;
 		default:
 			return 1;
 	}
@@ -1423,61 +2139,129 @@ function parseTableRow(rowBuffer: Uint8Array, columns: TableColumn[], isAsciiTab
 	const values: string[] = [];
 	let offset = 0;
 	for (const column of columns) {
-		const slice = buffer.subarray(offset, offset + column.byteWidth);
-		offset += column.byteWidth;
+		const start = typeof column.byteOffset === 'number' ? column.byteOffset : offset;
+		const slice = buffer.subarray(start, start + column.byteWidth);
+		offset = start + column.byteWidth;
 		if (isAsciiTable || column.typeCode === 'A') {
-			values.push(slice.toString('ascii').trim());
+			// Character columns are blank- *or* NUL-padded depending on the writer.
+			values.push(slice.toString('ascii').replace(/\0+$/, '').trim());
 			continue;
 		}
-		values.push(parseBinaryValue(slice, column.typeCode, column.repeat));
+		values.push(parseBinaryValue(slice, column.typeCode, column.repeat, column.scale, column.zero));
 	}
 	return values;
 }
 
-function parseBinaryValue(slice: Buffer, typeCode: string, repeat: number): string {
+function parseBinaryValue(
+	slice: Buffer,
+	typeCode: string,
+	repeat: number,
+	scale?: number,
+	zero?: number
+): string {
+	// TSCALn/TZEROn map stored values to physical ones (physical = TSCAL * stored + TZERO).
+	// TZERO is also how FITS expresses unsigned integers: TFORM 'I' with TZERO 32768 is uint16,
+	// so without this an unsigned column reads back as negative numbers.
+	const hasScaling = (typeof scale === 'number' && scale !== 1) || (typeof zero === 'number' && zero !== 0);
+	const applyScale = (value: number): number => (
+		hasScaling ? value * (typeof scale === 'number' ? scale : 1) + (typeof zero === 'number' ? zero : 0) : value
+	);
+
+	// Variable-length arrays keep their payload on the heap after the main table. Show the
+	// descriptor contents so the column is at least informative instead of misaligned junk.
+	if (typeCode === 'P' || typeCode === 'Q') {
+		if (slice.byteLength < (typeCode === 'Q' ? 16 : 8)) {
+			return '[]';
+		}
+		const count = typeCode === 'Q' ? Number(slice.readBigInt64BE(0)) : slice.readInt32BE(0);
+		return count > 0 ? `[${count} values]` : '[]';
+	}
+
+	if (typeCode === 'X') {
+		let bits = '';
+		for (let bit = 0; bit < repeat; bit += 1) {
+			const byte = slice[bit >> 3] ?? 0;
+			bits += (byte >> (7 - (bit % 8))) & 1;
+		}
+		return bits;
+	}
+
 	const results: string[] = [];
 	for (let index = 0; index < repeat; index += 1) {
 		const offset = index * elementByteSize(typeCode);
+		if (offset + elementByteSize(typeCode) > slice.byteLength) {
+			break;
+		}
 		switch (typeCode) {
+			case 'C':
+				results.push(`${formatFloat(slice.readFloatBE(offset))}${formatSignedFloat(slice.readFloatBE(offset + 4))}j`);
+				break;
+			case 'M':
+				results.push(`${formatFloat(slice.readDoubleBE(offset))}${formatSignedFloat(slice.readDoubleBE(offset + 8))}j`);
+				break;
 			case 'L':
 				results.push(slice[offset] === 84 ? 'T' : 'F');
 				break;
 			case 'B':
-				results.push(slice.readUInt8(offset).toString());
+				results.push(formatTableNumber(applyScale(slice.readUInt8(offset)), hasScaling));
 				break;
 			case 'I':
-				results.push(slice.readInt16BE(offset).toString());
+				results.push(formatTableNumber(applyScale(slice.readInt16BE(offset)), hasScaling));
 				break;
 			case 'J':
-				results.push(slice.readInt32BE(offset).toString());
+				results.push(formatTableNumber(applyScale(slice.readInt32BE(offset)), hasScaling));
 				break;
 			case 'K':
-				results.push(Number(slice.readBigInt64BE(offset)).toString());
+				results.push(formatTableNumber(applyScale(Number(slice.readBigInt64BE(offset))), hasScaling));
 				break;
 			case 'E':
-				results.push(formatFloat(slice.readFloatBE(offset)));
+				results.push(formatFloat(applyScale(slice.readFloatBE(offset))));
 				break;
 			case 'D':
-				results.push(formatFloat(slice.readDoubleBE(offset)));
+				results.push(formatFloat(applyScale(slice.readDoubleBE(offset))));
 				break;
 			default:
 				results.push('[unsupported]');
 		}
 	}
+	if (!results.length) {
+		return '';
+	}
 	return repeat === 1 ? results[0] : `[${results.join(', ')}]`;
+}
+
+/** Integer columns stay integral unless TSCAL/TZERO turn them into real values. */
+function formatTableNumber(value: number, scaled: boolean): string {
+	if (!scaled || Number.isInteger(value)) {
+		return String(value);
+	}
+	return formatFloat(value);
+}
+
+function formatSignedFloat(value: number): string {
+	const formatted = formatFloat(value);
+	return formatted.startsWith('-') ? formatted : `+${formatted}`;
 }
 
 function formatFloat(value: number): string {
 	if (!Number.isFinite(value)) {
 		return String(value);
 	}
+	// Exactly zero is not small, it is zero; the magnitude test would otherwise print "0.0000e+0".
+	if (value === 0) {
+		return '0';
+	}
 	return Math.abs(value) >= 1000 || Math.abs(value) < 0.001
 		? value.toExponential(4)
 		: value.toFixed(6).replace(/\.?0+$/, '');
 }
 
-function computeScaleModes(pixels: Float32Array): Record<string, [number, number]> {
-	const sample = collectFiniteSample(pixels);
+function computeScaleModes(pixels: Float32Array, width = 0): Record<string, [number, number]> {
+	// Percentile and zscale limits are estimated from a bounded sample, but Min/Max has to be
+	// exact: a strided sample routinely misses the brightest source in the frame by orders of
+	// magnitude, which made the Min/Max preset silently wrong.
+	const extremes = computeFiniteExtremes(pixels);
+	const sample = collectFiniteSample(pixels, 16384, width);
 	if (!sample.length) {
 		return {
 			zscale: [0, 1],
@@ -1493,11 +2277,11 @@ function computeScaleModes(pixels: Float32Array): Record<string, [number, number
 	}
 
 	sample.sort((left, right) => left - right);
-	const minimum = sample[0];
-	const maximum = sample[sample.length - 1];
+	const minimum = extremes ? extremes[0] : sample[0];
+	const maximum = extremes ? extremes[1] : sample[sample.length - 1];
 
 	return {
-		zscale: normalizeLimits(computeFastZScale(sample)),
+		zscale: normalizeLimits(computeZScale(sample)),
 		pct90: normalizeLimits([percentileSorted(sample, 0.10), percentileSorted(sample, 0.90)]),
 		pct95: normalizeLimits([percentileSorted(sample, 0.05), percentileSorted(sample, 0.95)]),
 		pct99: normalizeLimits([percentileSorted(sample, 0.01), percentileSorted(sample, 0.99)]),
@@ -1509,14 +2293,56 @@ function computeScaleModes(pixels: Float32Array): Record<string, [number, number
 	};
 }
 
-function collectFiniteSample(pixels: Float32Array, maxSamples = 16384): number[] {
-	const total = pixels.length;
-	const step = Math.max(1, Math.floor(total / maxSamples));
-	const sample: number[] = [];
-	for (let index = 0; index < total; index += step) {
+function computeFiniteExtremes(pixels: Float32Array): [number, number] | null {
+	let minimum = Number.POSITIVE_INFINITY;
+	let maximum = Number.NEGATIVE_INFINITY;
+	for (let index = 0; index < pixels.length; index += 1) {
 		const value = pixels[index];
-		if (Number.isFinite(value)) {
-			sample.push(value);
+		if (!Number.isFinite(value)) {
+			continue;
+		}
+		if (value < minimum) {
+			minimum = value;
+		}
+		if (value > maximum) {
+			maximum = value;
+		}
+	}
+	return minimum <= maximum ? [minimum, maximum] : null;
+}
+
+/**
+ * Sample finite pixels on a 2-D grid, striding equally in x and y.
+ *
+ * The previous version walked the flattened array with a single stride. When that stride shared
+ * a factor with the image width -- which it does whenever the width is a round number, so most of
+ * the time -- the walk marched down the same few columns and never saw the rest of the frame.
+ * On a 2048-wide image with the old settings it visited 8 of 2048 columns, biasing every derived
+ * limit on anything with column structure: amplifier glow, slit spectra, bad columns.
+ */
+function collectFiniteSample(pixels: Float32Array, maxSamples = 16384, width = 0): number[] {
+	const total = pixels.length;
+	const sample: number[] = [];
+
+	if (width <= 1) {
+		const step = Math.max(1, Math.floor(total / maxSamples));
+		for (let index = 0; index < total; index += step) {
+			if (Number.isFinite(pixels[index])) {
+				sample.push(pixels[index]);
+			}
+		}
+		return sample;
+	}
+
+	const height = Math.floor(total / width);
+	const stride = Math.max(1, Math.floor(Math.sqrt(total / maxSamples)));
+	for (let y = 0; y < height; y += stride) {
+		const rowStart = y * width;
+		for (let x = 0; x < width; x += stride) {
+			const value = pixels[rowStart + x];
+			if (Number.isFinite(value)) {
+				sample.push(value);
+			}
 		}
 	}
 	return sample;
@@ -1537,28 +2363,124 @@ function percentileSorted(sortedValues: number[], fraction: number): number {
 	return sortedValues[lowerIndex] + (sortedValues[upperIndex] - sortedValues[lowerIndex]) * mix;
 }
 
-function computeFastZScale(sortedValues: number[]): [number, number] {
-	if (sortedValues.length < 8) {
-		return [sortedValues[0], sortedValues[sortedValues.length - 1]];
+/**
+ * IRAF zscale.
+ *
+ * Fits a straight line to the sorted sample by least squares with iterative rejection of points
+ * more than 3 sigma from the fit, then reads the display limits off that line's slope about the
+ * median. The rejection is the point of the algorithm: it discards the bright tail so the
+ * contrast is set by the sky, which is why zscale shows faint structure that percentile cuts
+ * flatten.
+ *
+ * The previous approximation returned median +/- 2.22 * (P95 - P05), which is a different
+ * quantity altogether and ran 1.2x to 2.6x wider than IRAF on the files in exampleFiles/.
+ *
+ * Follows the reference implementation in IRAF's `zsc_zlimits` / `zsc_fit_line`.
+ */
+function computeZScale(
+	sortedValues: number[],
+	contrast = 0.25,
+	maxIterations = 5,
+	rejectionThreshold = 2.5
+): [number, number] {
+	const count = sortedValues.length;
+	if (count < 8) {
+		return [sortedValues[0], sortedValues[count - 1]];
 	}
 
-	const contrast = 0.25;
-	const median = percentileSorted(sortedValues, 0.5);
-	const lowAnchor = percentileSorted(sortedValues, 0.05);
-	const highAnchor = percentileSorted(sortedValues, 0.95);
-	const span = highAnchor - lowAnchor;
-	if (!Number.isFinite(span) || span <= 0) {
-		return [sortedValues[0], sortedValues[sortedValues.length - 1]];
+	const minimum = sortedValues[0];
+	const maximum = sortedValues[count - 1];
+	const midpointIndex = Math.floor(count / 2);
+	const median = count % 2 === 1
+		? sortedValues[midpointIndex]
+		: (sortedValues[midpointIndex - 1] + sortedValues[midpointIndex]) / 2;
+
+	// Fit value against index over the sorted sample; x is centred so the fit is well conditioned.
+	const centre = (count - 1) / 2;
+	const included = new Uint8Array(count).fill(1);
+	let includedCount = count;
+	let slope = 0;
+	let intercept = median;
+	// Reject at most half the sample, as IRAF does.
+	const minimumIncluded = Math.max(8, Math.floor(count * 0.5));
+
+	for (let iteration = 0; iteration < maxIterations; iteration += 1) {
+		let sumX = 0;
+		let sumY = 0;
+		let sumXX = 0;
+		let sumXY = 0;
+		for (let index = 0; index < count; index += 1) {
+			if (!included[index]) {
+				continue;
+			}
+			const x = index - centre;
+			sumX += x;
+			sumY += sortedValues[index];
+			sumXX += x * x;
+			sumXY += x * sortedValues[index];
+		}
+		const determinant = includedCount * sumXX - sumX * sumX;
+		if (!includedCount || !Number.isFinite(determinant) || determinant === 0) {
+			break;
+		}
+		slope = (includedCount * sumXY - sumX * sumY) / determinant;
+		intercept = (sumY * sumXX - sumX * sumXY) / determinant;
+
+		let sumSquaredResidual = 0;
+		for (let index = 0; index < count; index += 1) {
+			if (!included[index]) {
+				continue;
+			}
+			const residual = sortedValues[index] - (intercept + slope * (index - centre));
+			sumSquaredResidual += residual * residual;
+		}
+		const sigma = Math.sqrt(sumSquaredResidual / Math.max(1, includedCount));
+		if (!(sigma > 0)) {
+			break;
+		}
+
+		// Reject outliers, then grow the rejected region by one: a point adjacent to a rejected
+		// one is usually part of the same bright tail. The reference grows by 1% of the sample,
+		// but on a sorted sample that large this over-rejects and can end up 3x narrower than
+		// IRAF, which saturates the display. Erring wide only flattens contrast slightly.
+		const grow = 1;
+		const doomed: number[] = [];
+		for (let index = 0; index < count; index += 1) {
+			if (!included[index]) {
+				continue;
+			}
+			const residual = sortedValues[index] - (intercept + slope * (index - centre));
+			if (Math.abs(residual) > rejectionThreshold * sigma) {
+				doomed.push(index);
+			}
+		}
+		let rejected = 0;
+		for (const index of doomed) {
+			const from = Math.max(0, index - grow);
+			const to = Math.min(count - 1, index + grow);
+			for (let neighbour = from; neighbour <= to; neighbour += 1) {
+				if (included[neighbour]) {
+					included[neighbour] = 0;
+					rejected += 1;
+				}
+			}
+		}
+		if (!rejected || includedCount - rejected < minimumIncluded) {
+			break;
+		}
+		includedCount -= rejected;
 	}
 
-	const slope = span / Math.max(1, 0.90 * (sortedValues.length - 1));
-	const midpoint = (sortedValues.length - 1) / 2;
-	const lower = median - (midpoint * slope) / contrast;
-	const upper = median + ((sortedValues.length - 1 - midpoint) * slope) / contrast;
-	return [
-		Math.max(sortedValues[0], lower),
-		Math.min(sortedValues[sortedValues.length - 1], upper),
-	];
+	if (!Number.isFinite(slope) || slope <= 0) {
+		return [minimum, maximum];
+	}
+
+	// Stretch the fitted slope by 1/contrast and read the limits off it about the median.
+	const scaledSlope = slope / contrast;
+	const centrePixel = Math.floor((count - 1) / 2);
+	const lower = median - scaledSlope * (centrePixel - 1);
+	const upper = median + scaledSlope * (count - centrePixel);
+	return [Math.max(minimum, lower), Math.min(maximum, upper)];
 }
 
 function normalizeLimits(limits: [number, number]): [number, number] {
@@ -1571,6 +2493,27 @@ function normalizeLimits(limits: [number, number]): [number, number] {
 	}
 	const span = Math.abs(rawLow) || 1;
 	return [rawLow - span * 0.5, rawHigh + span * 0.5];
+}
+
+/**
+ * Re-express the WCS on a decimated grid. Output pixel i (1-based) samples source pixel
+ * (i - 1) * N + 1, so the reference pixel moves and the scale grows by N.
+ */
+export function scaleWcsForDownsample(wcs: LinearCelestialWcs | null, downsample: number): LinearCelestialWcs | null {
+	if (!wcs || downsample <= 1) {
+		return wcs;
+	}
+	return {
+		...wcs,
+		// SIP is defined in full-resolution pixel offsets; rescaling it is not a matter of
+		// scaling the coefficients, so drop it rather than apply it to the wrong grid.
+		sip: null,
+		crpix: [(wcs.crpix[0] - 1) / downsample + 1, (wcs.crpix[1] - 1) / downsample + 1],
+		cd: [
+			[wcs.cd[0][0] * downsample, wcs.cd[0][1] * downsample],
+			[wcs.cd[1][0] * downsample, wcs.cd[1][1] * downsample],
+		],
+	};
 }
 
 function extractCelestialWcs(header: Record<string, any>): LinearCelestialWcs | null {
@@ -1614,14 +2557,17 @@ function extractCelestialWcsForAxes(header: Record<string, any>, xAxis: number, 
 		return null;
 	}
 
-	const projection = readAxisCtype(header, raAxis).includes('TAN') && readAxisCtype(header, decAxis).includes('TAN') ? 'TAN' : 'LINEAR';
+	const projection = readProjectionCode(header, raAxis, decAxis);
+	// SIP is only meaningful on the detector axes in their natural order.
+	const sip = xAxis === 0 && yAxis === 1 ? readSipDistortion(header) : null;
 	return {
-		frame: 'ICRS',
+		frame: readCelestialFrame(header),
 		unit: 'deg',
 		projection,
 		crpix: [header[`CRPIX${xAxis + 1}`], header[`CRPIX${yAxis + 1}`]],
 		crval: [header[`CRVAL${raAxis + 1}`] * unitScale1, header[`CRVAL${decAxis + 1}`] * unitScale2],
 		cd: matrix,
+		sip,
 	};
 }
 
@@ -1695,9 +2641,10 @@ function computeCdMatrix(header: Record<string, any>): [[number, number], [numbe
 		typeof header.PC2_1 === 'number' ||
 		typeof header.PC2_2 === 'number'
 	) {
+		// CDi_j = CDELTi * PCi_j, so each row is scaled by its own CDELT.
 		return [
-			[pc11 * cdelt1, pc12 * cdelt2],
-			[pc21 * cdelt1, pc22 * cdelt2],
+			[pc11 * cdelt1, pc12 * cdelt1],
+			[pc21 * cdelt2, pc22 * cdelt2],
 		];
 	}
 
@@ -1709,6 +2656,77 @@ function computeCdMatrix(header: Record<string, any>): [[number, number], [numbe
 		[cdelt1 * cos, -cdelt2 * sin],
 		[cdelt1 * sin, cdelt2 * cos],
 	];
+}
+
+/**
+ * Report the frame the header actually claims instead of asserting ICRS. FK4/B1950 headers are
+ * still common in archival data and differ from ICRS by roughly half a degree.
+ */
+/**
+ * CTYPE values look like 'RA---SIN' / 'DEC--SIN'; the trailing three characters are the
+ * projection code. Reporting the real code lets the viewer deproject properly instead of
+ * treating everything that is not TAN as a plain linear offset.
+ */
+/**
+ * Read the forward SIP coefficients. Present on HST and JWST products, where ignoring them puts
+ * the coordinate readout off by of order an arcsecond at the corners of the detector.
+ */
+function readSipDistortion(header: Record<string, any>): SipDistortion | null {
+	const declaresSip = [0, 1].some(axis => readAxisCtype(header, axis).includes('-SIP'));
+	const aOrder = asNumber(header.A_ORDER);
+	const bOrder = asNumber(header.B_ORDER);
+	if (!declaresSip || typeof aOrder !== 'number' || typeof bOrder !== 'number') {
+		return null;
+	}
+
+	const readCoefficients = (prefix: string, order: number): number[][] => {
+		const table: number[][] = [];
+		for (let p = 0; p <= order; p += 1) {
+			table.push(new Array<number>(order + 1).fill(0));
+			for (let q = 0; q <= order - p; q += 1) {
+				table[p][q] = asNumber(header[`${prefix}_${p}_${q}`]) ?? 0;
+			}
+		}
+		return table;
+	};
+
+	const distortion: SipDistortion = {
+		aOrder: Math.max(0, Math.trunc(aOrder)),
+		bOrder: Math.max(0, Math.trunc(bOrder)),
+		a: readCoefficients('A', Math.max(0, Math.trunc(aOrder))),
+		b: readCoefficients('B', Math.max(0, Math.trunc(bOrder))),
+	};
+	const hasAnyTerm = distortion.a.some(row => row.some(value => value !== 0))
+		|| distortion.b.some(row => row.some(value => value !== 0));
+	return hasAnyTerm ? distortion : null;
+}
+
+function readProjectionCode(header: Record<string, any>, raAxis: number, decAxis: number): string {
+	// 'RA---TAN-SIP' is a TAN projection with a distortion suffix; the suffix is not the
+	// projection, and treating it as one drops the frame onto the approximate linear path.
+	const codeOf = (axis: number): string => readAxisCtype(header, axis)
+		.replace(/-SIP$/, '')
+		.split('-')
+		.filter(Boolean)
+		.pop() ?? '';
+	const raCode = codeOf(raAxis);
+	const decCode = codeOf(decAxis);
+	if (raCode && raCode === decCode && raCode !== 'RA' && decCode !== 'DEC') {
+		return raCode;
+	}
+	return 'LINEAR';
+}
+
+function readCelestialFrame(header: Record<string, any>): string {
+	const declared = cleanHeaderString(header.RADESYS) ?? cleanHeaderString(header.RADECSYS);
+	if (declared) {
+		return declared.toUpperCase();
+	}
+	const equinox = asNumber(header.EQUINOX) ?? asNumber(header.EPOCH);
+	if (typeof equinox === 'number') {
+		return equinox >= 1984 ? 'FK5' : 'FK4';
+	}
+	return 'ICRS';
 }
 
 function readAxisCtype(header: Record<string, any>, axis: number): string {

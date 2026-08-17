@@ -12,6 +12,38 @@ assertRuleContains('.data-table th', 'top', '0');
 assertRuleContains('.data-table th', 'z-index', '2');
 assertRuleDoesNotDeclare('.table-sort-button:hover', 'color');
 assertRuleDoesNotDeclare('.table-sort-button:hover', 'box-shadow');
+assertHiddenBeatsImportantDisplayRules();
+
+/**
+ * `.hidden` is a single class, so it ties on specificity with every other single-class rule and
+ * source order decides. Several toolbar rules declare `display: ... !important`; while `.hidden`
+ * sat above them, adding the class did nothing and the Bayer, colormap and Invert controls
+ * stayed on screen regardless of what the JS asked for.
+ */
+function assertHiddenBeatsImportantDisplayRules() {
+  const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const hiddenIndex = stripped.indexOf('.hidden {');
+  assert(hiddenIndex >= 0, 'expected a .hidden rule');
+
+  const competing = [];
+  const rulePattern = /([^{}]+)\{([^{}]*)\}/g;
+  let match = rulePattern.exec(stripped);
+  while (match) {
+    const selector = match[1].trim();
+    if (selector !== '.hidden' && /display\s*:[^;]*!important/.test(match[2])) {
+      competing.push({ selector, index: match.index });
+    }
+    match = rulePattern.exec(stripped);
+  }
+
+  assert(competing.length > 0, 'expected at least one competing !important display rule');
+  for (const rule of competing) {
+    assert(
+      rule.index < hiddenIndex,
+      `${rule.selector} declares display !important after .hidden, so .hidden cannot win`
+    );
+  }
+}
 
 function assertRuleContains(selector, property, expectedValue) {
   const rule = findRule(selector);

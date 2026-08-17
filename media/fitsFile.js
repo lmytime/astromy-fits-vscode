@@ -3,6 +3,15 @@
     const vscode = acquireVsCodeApi();
     const SPEED_OF_LIGHT_M_PER_S = 299792458;
 
+    // Generous, because a first read of a multi-gigabyte file is legitimately slow. The point is
+    // that a request which never gets answered ends as an actionable error instead of a spinner
+    // that stays up forever.
+    const REQUEST_TIMEOUT_MS = 120000;
+
+    function formatDuration(milliseconds) {
+        return milliseconds >= 1000 ? `${Math.round(milliseconds / 1000)}s` : `${milliseconds}ms`;
+    }
+
     class RpcClient {
         constructor() {
             this.nextId = 1;
@@ -17,6 +26,7 @@
                     return;
                 }
                 this.pending.delete(body.requestId);
+                window.clearTimeout(pending.timeoutHandle);
                 if (body.error) {
                     pending.reject(new Error(body.error));
                     return;
@@ -25,10 +35,17 @@
             });
         }
 
-        request(method, args) {
+        request(method, args, options = {}) {
             const requestId = this.nextId++;
+            const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : REQUEST_TIMEOUT_MS;
             return new Promise((resolve, reject) => {
-                this.pending.set(requestId, { resolve, reject });
+                const timeoutHandle = timeoutMs > 0
+                    ? window.setTimeout(() => {
+                        this.pending.delete(requestId);
+                        reject(new Error(`The ${method} request timed out after ${formatDuration(timeoutMs)}.`));
+                    }, timeoutMs)
+                    : 0;
+                this.pending.set(requestId, { resolve, reject, timeoutHandle });
                 vscode.postMessage({
                     type: 'request',
                     requestId,
@@ -82,9 +99,6 @@
                 toolbarHost: this.bottomMetaActions,
                 onCursorSample: (sample) => this._handleImageCursorSample(sample),
             });
-            this.cubeControlsHost = document.createElement('div');
-            this.cubeControlsHost.className = 'cube-controls hidden';
-            this.imagePane.insertBefore(this.cubeControlsHost, this.imagePane.firstChild);
             this.spectrumPanel = document.createElement('div');
             this.spectrumPanel.className = 'cube-spectrum-panel hidden';
             this.spectrumPanel.style.height = '180px';
@@ -99,7 +113,14 @@
             this.spectrumCollapseKeyDown = false;
             this.spectrumDrag = null;
 
+            this.titleEl.setAttribute('tabindex', '0');
             this.titleEl.addEventListener('click', () => this.toggleTopPanel());
+            this.titleEl.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+                    event.preventDefault?.();
+                    this.toggleTopPanel();
+                }
+            });
             this._registerSplitters();
             this._registerSpectrumEvents();
         }
@@ -127,13 +148,44 @@
 
             this.selectedIndex = index;
             this.rowElements.forEach((row) => {
-                row.classList.toggle('selected', Number(row.dataset.index) === index);
+                const isSelected = Number(row.dataset.index) === index;
+                row.classList.toggle('selected', isSelected);
+                row.setAttribute('aria-selected', String(isSelected));
+                row.setAttribute('tabindex', isSelected ? '0' : '-1');
             });
 
             await Promise.all([
                 this._renderHeader(index),
                 this._renderData(index),
             ]);
+        }
+
+        _handleHduRowKeyDown(event, index) {
+            const key = event.key;
+            if (key === 'Enter' || key === ' ' || key === 'Spacebar') {
+                event.preventDefault?.();
+                void this.selectHdu(index);
+                return;
+            }
+
+            const offsets = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 };
+            let target = null;
+            if (key in offsets) {
+                target = index + offsets[key];
+            } else if (key === 'Home') {
+                target = 0;
+            } else if (key === 'End') {
+                target = this.rowElements.length - 1;
+            }
+            if (target === null) {
+                return;
+            }
+
+            event.preventDefault?.();
+            const clamped = clampInteger(target, 0, Math.max(0, this.rowElements.length - 1));
+            void this.selectHdu(clamped);
+            const row = this.rowElements[clamped];
+            row?.focus?.();
         }
 
         toggleTopPanel() {
@@ -235,7 +287,9 @@
             });
 
             document.addEventListener('keydown', (event) => {
-                if (isEditableTarget(event.target)) {
+                // Never swallow shortcuts: plain "c" toggles collapse selection, but Ctrl/Cmd+C
+                // must still copy the header text or table cells the user has selected.
+                if (isEditableTarget(event.target) || event.ctrlKey || event.metaKey || event.altKey) {
                     return;
                 }
                 const key = (event.key || '').toLowerCase();
@@ -255,12 +309,18 @@
                     this.spectrumPanel.classList.add('selecting-collapse');
                 }
             });
+            const releaseCollapseKey = () => {
+                this.spectrumCollapseKeyDown = false;
+                this.spectrumPanel.classList.remove('selecting-collapse');
+            };
             document.addEventListener('keyup', (event) => {
                 if ((event.key || '').toLowerCase() === 'c') {
-                    this.spectrumCollapseKeyDown = false;
-                    this.spectrumPanel.classList.remove('selecting-collapse');
+                    releaseCollapseKey();
                 }
             });
+            // A keyup never arrives if focus leaves the webview while "c" is held, which would
+            // otherwise leave the panel stuck in collapse-selection mode.
+            window.addEventListener?.('blur', releaseCollapseKey);
 
             this.spectrumCanvas.addEventListener('pointerdown', (event) => {
                 const state = this._getSelectedCubeState();
@@ -314,7 +374,6 @@
                 this.spectrumDrag = null;
                 const hdu = this.manifest.hdus[this.selectedIndex];
                 this._sanitizeCubeState(hdu, state);
-                this._hideCubeControls();
                 this._renderSpectrumPanel(hdu, state);
                 this._scheduleCubeImageRefresh(hdu, true);
             };
@@ -328,7 +387,13 @@
             const imageCount = this.manifest.hdus.filter((hdu) => hdu.kind === 'image').length;
             const tableCount = this.manifest.hdus.filter((hdu) => hdu.kind === 'table').length;
             const readableSize = humanFileSize(this.manifest.fileSize);
-            this.titleEl.innerHTML = `<span class="title-toggle-icon" aria-hidden="true"></span><span class="title-summary">${this.manifest.hduCount} HDU${this.manifest.hduCount !== 1 ? 's' : ''}</span><span id="longtitle">, ${imageCount} image${imageCount !== 1 ? 's' : ''}, ${tableCount} table${tableCount !== 1 ? 's' : ''} <span id="filesize">${readableSize}</span></span>`;
+            // Only mention what the file actually contains: "0 tables" is noise.
+            const counts = [
+                imageCount ? `${imageCount} image${imageCount !== 1 ? 's' : ''}` : null,
+                tableCount ? `${tableCount} table${tableCount !== 1 ? 's' : ''}` : null,
+            ].filter(Boolean);
+            const detail = counts.length ? `, ${counts.join(', ')} ` : ' ';
+            this.titleEl.innerHTML = `<span class="title-toggle-icon" aria-hidden="true"></span><span class="title-summary">${this.manifest.hduCount} HDU${this.manifest.hduCount !== 1 ? 's' : ''}</span><span id="longtitle">${detail}<span id="filesize">${readableSize}</span></span>`;
             this.titleEl.setAttribute('title', 'Toggle HDU tree and header');
             this.titleEl.setAttribute('aria-expanded', String(!this.topCollapsed));
             this.titleEl.classList.toggle('top-collapsed', this.topCollapsed);
@@ -339,7 +404,15 @@
                 return -1;
             }
             const dataHdus = getDataHdus(this.manifest);
-            return dataHdus.length === 1 ? dataHdus[0].index : 0;
+            if (dataHdus.length === 1) {
+                return dataHdus[0].index;
+            }
+            // Multi-extension files (JWST/HST products, most notably) carry an empty primary HDU.
+            // Landing there shows "No preview is available"; open the first previewable HDU instead.
+            const previewable = this.manifest.hdus.find(
+                (hdu) => hdu.hasData && (hdu.kind === 'image' || hdu.kind === 'table')
+            );
+            return previewable ? previewable.index : 0;
         }
 
         _shouldAutoCollapseTopPanel() {
@@ -363,14 +436,23 @@
             thead.appendChild(headerRow);
             table.appendChild(thead);
 
+            table.setAttribute('role', 'grid');
+            table.setAttribute('aria-label', 'HDUs in this file');
+
             const tbody = document.createElement('tbody');
             this.manifest.hdus.forEach((hdu) => {
                 const row = document.createElement('tr');
                 row.dataset.index = String(hdu.index);
+                // Roving tabindex: one stop for the whole list, arrows move within it.
+                row.setAttribute('tabindex', hdu.index === 0 ? '0' : '-1');
+                row.setAttribute('role', 'row');
+                row.setAttribute('aria-selected', 'false');
 
                 const extensionLabel = hdu.index === 0 ? 'PRIMARY' : (hdu.extName || 'EXTENSION');
-                const typeLabel = hdu.kind === 'image' ? 'image' : (hdu.kind === 'table' ? 'table' : hdu.type.toLowerCase());
-                const dimensionsLabel = hdu.dimensions.length ? hdu.dimensions.join('x') : '-';
+                const typeLabel = hdu.compressedImage
+                    ? 'image (compressed)'
+                    : (hdu.kind === 'image' ? 'image' : (hdu.kind === 'table' ? 'table' : hdu.type.toLowerCase()));
+                const dimensionsLabel = formatHduDimensions(hdu);
 
                 [hdu.index, extensionLabel, typeLabel, dimensionsLabel].forEach((value) => {
                     const cell = document.createElement('td');
@@ -380,6 +462,9 @@
 
                 row.addEventListener('click', () => {
                     void this.selectHdu(hdu.index);
+                });
+                row.addEventListener('keydown', (event) => {
+                    this._handleHduRowKeyDown(event, hdu.index);
                 });
                 tbody.appendChild(row);
             });
@@ -405,6 +490,7 @@
                 if (this.selectedIndex !== expectedIndex) {
                     return;
                 }
+                this.headerCardsPromises.delete(index);
                 this._setHeaderPlaceholder(error instanceof Error ? error.message : String(error));
             }
         }
@@ -416,7 +502,17 @@
             this._hideAllDataPanes();
 
             try {
-                if (hdu.kind === 'image') {
+                if (hdu.compressedImage && !hdu.compressedImage.supported) {
+                    const shape = hdu.compressedImage.dimensions.length
+                        ? hdu.compressedImage.dimensions.join('x')
+                        : 'unknown size';
+                    const algorithm = hdu.compressedImage.algorithm || 'an unknown algorithm';
+                    this._showPlaceholder(
+                        `This is a tile-compressed image (${shape}) using ${algorithm}, which cannot be `
+                        + 'decoded yet. RICE_1, GZIP_1, GZIP_2 and PLIO_1 can be previewed. '
+                        + 'The header above describes the full image.'
+                    );
+                } else if (hdu.kind === 'image') {
                     this._showImagePane('Loading image preview...');
                     await this._renderImage(hdu, expectedIndex);
                 } else if (hdu.kind === 'table') {
@@ -429,21 +525,24 @@
                 if (this.selectedIndex !== expectedIndex) {
                     return;
                 }
-                this._showPlaceholder(error instanceof Error ? error.message : String(error));
+                this._showPlaceholder(
+                    error instanceof Error ? error.message : String(error),
+                    () => { void this._renderData(index); }
+                );
             }
         }
 
         _renderMeta(hdu) {
             const extensionLabel = hdu.index === 0 ? 'PRIMARY' : (hdu.extName || 'EXTENSION');
-            const dimensionsLabel = hdu.dimensions.length ? hdu.dimensions.join('x') : 'no data axes';
-            const bitpixLabel = typeof hdu.bitpix === 'number' ? `BITPIX ${hdu.bitpix}` : null;
+            const dimensionsLabel = hdu.dimensions.length || hdu.compressedImage
+                ? formatHduDimensions(hdu)
+                : 'no data axes';
             const sizeLabel = hdu.hasData ? humanFileSize(hdu.dataByteLength) : 'no payload';
             const items = [
                 `HDU ${hdu.index}`,
                 extensionLabel,
                 hdu.kind,
                 dimensionsLabel,
-                bitpixLabel,
                 sizeLabel,
             ].filter(Boolean);
             this.bottomMetaMain.textContent = items.join(' • ');
@@ -460,6 +559,24 @@
             input.placeholder = 'Search header keywords...';
             searchBar.appendChild(input);
 
+            const matchCount = document.createElement('span');
+            matchCount.className = 'header-match-count';
+            searchBar.appendChild(matchCount);
+
+            let visibleCards = cards;
+            const copyButton = createActionButton('Copy', async () => {
+                try {
+                    await navigator.clipboard.writeText(visibleCards.join('\n'));
+                    copyButton.textContent = 'Copied';
+                    window.setTimeout(() => { copyButton.textContent = 'Copy'; }, 1200);
+                } catch (error) {
+                    copyButton.textContent = 'Copy failed';
+                    window.setTimeout(() => { copyButton.textContent = 'Copy'; }, 1600);
+                }
+            });
+            copyButton.title = 'Copy the header cards shown below';
+            searchBar.appendChild(copyButton);
+
             const scrollArea = document.createElement('div');
             scrollArea.className = 'header-scroll';
             const pre = document.createElement('pre');
@@ -469,6 +586,8 @@
             const renderLines = () => {
                 const term = input.value.trim().toLowerCase();
                 const filtered = term ? cards.filter((line) => line.toLowerCase().includes(term)) : cards;
+                visibleCards = filtered;
+                matchCount.textContent = term ? `${filtered.length}/${cards.length}` : `${cards.length} cards`;
                 pre.innerHTML = '';
                 if (!filtered.length) {
                     pre.textContent = 'No matches.';
@@ -482,7 +601,12 @@
                 });
             };
 
-            input.addEventListener('input', renderLines);
+            // Re-rendering thousands of cards on every keystroke stalls typing on large headers.
+            let renderHandle = 0;
+            input.addEventListener('input', () => {
+                window.clearTimeout(renderHandle);
+                renderHandle = window.setTimeout(renderLines, 120);
+            });
             renderLines();
 
             this.rightContainer.appendChild(searchBar);
@@ -494,10 +618,8 @@
             const requestToken = cubeState ? ++cubeState.requestToken : 0;
             const imageRequest = cubeState ? this._buildImageRequest(hdu, cubeState) : {};
             if (cubeState) {
-                this._hideCubeControls();
                 this._renderSpectrumPanel(hdu, cubeState);
             } else {
-                this._hideCubeControls();
                 this._hideSpectrumPanel();
             }
             if (options.preserveImage) {
@@ -533,6 +655,17 @@
             const state = this._getOrCreateTableState(hdu.index);
             state.requestToken += 1;
             const requestToken = state.requestToken;
+            this._setDataLoading(true, 'Loading table rows');
+            try {
+                await this._renderTableInner(hdu, expectedIndex, state, requestToken);
+            } finally {
+                if (state.requestToken === requestToken) {
+                    this._setDataLoading(false);
+                }
+            }
+        }
+
+        async _renderTableInner(hdu, expectedIndex, state, requestToken) {
             const meta = await this._ensureTableMeta(hdu.index);
             if (this.selectedIndex !== expectedIndex || state.requestToken !== requestToken) {
                 return;
@@ -541,13 +674,29 @@
 
             const totalForPaging = state.filterTerm ? (state.totalMatchedRows || meta.totalRows) : meta.totalRows;
             const page = Math.max(0, Math.min(state.page, Math.max(0, Math.ceil(Math.max(1, totalForPaging) / state.pageSize) - 1)));
-            const pageResult = await this.rpc.request('getTablePage', {
-                hduIndex: hdu.index,
-                page,
-                pageSize: state.pageSize,
-                searchTerm: state.filterTerm,
-                sort: state.sort,
-            });
+            let pageResult;
+            try {
+                pageResult = await this.rpc.request('getTablePage', {
+                    hduIndex: hdu.index,
+                    page,
+                    pageSize: state.pageSize,
+                    searchTerm: state.filterTerm,
+                    sort: state.sort,
+                });
+            } catch (error) {
+                // Filtering and sorting need the whole table, which very large ones are not held
+                // in. Drop back to plain paging and say why, rather than losing the table.
+                if (!state.filterTerm && !state.sort) {
+                    throw error;
+                }
+                state.tableNotice = error instanceof Error ? error.message : String(error);
+                state.filterTerm = '';
+                state.searchInputValue = '';
+                state.sort = null;
+                state.page = 0;
+                await this._renderTable(hdu, expectedIndex);
+                return;
+            }
             if (this.selectedIndex !== expectedIndex || state.requestToken !== requestToken) {
                 return;
             }
@@ -555,6 +704,7 @@
             state.rows = pageResult.rows;
             state.totalRows = pageResult.totalRows;
             state.totalMatchedRows = pageResult.totalMatchedRows;
+            state.rowIndices = pageResult.rowIndices || null;
 
             this._drawTable(hdu.index);
         }
@@ -598,17 +748,14 @@
                 }, 150);
             });
 
-            const pageSizeSelect = document.createElement('select');
-            pageSizeSelect.className = 'scale-select';
-            this.config.tablePageSizes.forEach((pageSize) => {
-                const option = document.createElement('option');
-                option.value = String(pageSize);
-                option.textContent = `${pageSize} rows`;
-                if (pageSize === state.pageSize) {
-                    option.selected = true;
+            const pageSizeSelect = window.createFitsSelect(
+                this.config.tablePageSizes.map((pageSize) => [String(pageSize), `${pageSize} rows`]),
+                {
+                    className: 'scale-select',
+                    ariaLabel: 'Rows per page',
+                    value: String(state.pageSize),
                 }
-                pageSizeSelect.appendChild(option);
-            });
+            );
             pageSizeSelect.addEventListener('change', async () => {
                 state.pageSize = Number(pageSizeSelect.value);
                 state.page = 0;
@@ -633,6 +780,14 @@
             });
             nextButton.disabled = state.page >= pageCount - 1;
 
+            const notice = document.createElement('div');
+            notice.className = 'table-notice';
+            if (state.tableNotice) {
+                notice.textContent = state.tableNotice;
+            } else {
+                notice.classList.add('hidden');
+            }
+
             const summary = document.createElement('div');
             summary.className = 'table-summary';
             const visibleStart = pageRows.length ? state.page * state.pageSize + 1 : 0;
@@ -641,8 +796,38 @@
                 ? `Matches ${visibleStart}-${visibleEnd} of ${state.totalMatchedRows} • Page ${state.page + 1}/${pageCount}`
                 : `Rows ${visibleStart}-${visibleEnd} of ${state.totalRows} • Page ${state.page + 1}/${pageCount}`;
 
-            controls.append(filterInput, summary, prevButton, nextButton, pageSizeSelect);
+            const exportButton = createActionButton('Export CSV', async () => {
+                if (exportButton.disabled) {
+                    return;
+                }
+                const previousLabel = exportButton.textContent;
+                exportButton.disabled = true;
+                exportButton.textContent = 'Exporting...';
+                try {
+                    const outcome = await this.rpc.request('exportTableCsv', {
+                        hduIndex: index,
+                        searchTerm: state.filterTerm,
+                        sort: state.sort,
+                    });
+                    exportButton.textContent = outcome && outcome.saved
+                        ? `Saved ${outcome.rowCount.toLocaleString()} rows`
+                        : previousLabel;
+                } catch (error) {
+                    exportButton.textContent = error instanceof Error ? error.message : 'Export failed';
+                } finally {
+                    exportButton.disabled = false;
+                    window.setTimeout(() => { exportButton.textContent = previousLabel; }, 2500);
+                }
+            });
+            exportButton.classList.add('table-export-button');
+            exportButton.title = state.filterTerm
+                ? 'Export the matching rows, in the current sort order, as CSV'
+                : 'Export all rows, in the current sort order, as CSV';
+            exportButton.disabled = !columns.length;
+
+            controls.append(filterInput, summary, prevButton, nextButton, pageSizeSelect, exportButton);
             wrapper.appendChild(controls);
+            wrapper.appendChild(notice);
 
             const scrollArea = document.createElement('div');
             scrollArea.className = 'table-scroll';
@@ -652,6 +837,13 @@
 
             const thead = document.createElement('thead');
             const headRow = document.createElement('tr');
+
+            const indexHeader = document.createElement('th');
+            indexHeader.className = 'row-index-header';
+            indexHeader.textContent = '#';
+            indexHeader.title = 'Row number in the file';
+            headRow.appendChild(indexHeader);
+
             columns.forEach((column) => {
                 const th = document.createElement('th');
                 const label = document.createElement('button');
@@ -701,14 +893,24 @@
             if (!pageRows.length) {
                 const emptyRow = document.createElement('tr');
                 const td = document.createElement('td');
-                td.colSpan = columns.length;
+                td.colSpan = columns.length + 1;
                 td.className = 'no-results';
                 td.textContent = state.filterTerm ? 'No matching rows found.' : 'No rows available.';
                 emptyRow.appendChild(td);
                 tbody.appendChild(emptyRow);
             } else {
-                pageRows.forEach((row) => {
+                pageRows.forEach((row, offset) => {
                     const tr = document.createElement('tr');
+                    // Row number in the file, so it still identifies the record once the view is
+                    // sorted or filtered.
+                    const indexCell = document.createElement('td');
+                    indexCell.className = 'row-index-cell';
+                    const rowNumber = state.rowIndices && typeof state.rowIndices[offset] === 'number'
+                        ? state.rowIndices[offset] + 1
+                        : state.page * state.pageSize + offset + 1;
+                    indexCell.textContent = String(rowNumber);
+                    tr.appendChild(indexCell);
+
                     row.forEach((cell) => {
                         const td = document.createElement('td');
                         appendHighlightedLine(td, cell || '', state.filterTerm);
@@ -724,175 +926,17 @@
 
             this.tablePane.innerHTML = '';
             this.tablePane.appendChild(wrapper);
+            // Redrawing the pane detaches the overlay, so put it back rather than leaving a
+            // live reference to a node that is no longer in the document.
+            if (this.loadingBar) {
+                this.tablePane.appendChild(this.loadingBar);
+            }
             if (shouldRestoreFilterFocus) {
                 filterInput.focus();
                 const selectionStart = typeof filterSelectionStart === 'number' ? filterSelectionStart : filterInput.value.length;
                 const selectionEnd = typeof filterSelectionEnd === 'number' ? filterSelectionEnd : filterInput.value.length;
                 filterInput.setSelectionRange(selectionStart, selectionEnd);
             }
-        }
-
-        _renderCubeControls(hdu, state) {
-            this._sanitizeCubeState(hdu, state);
-            const axes = getActiveAxes(hdu);
-            this.cubeControlsHost.innerHTML = '';
-            this.cubeControlsHost.classList.remove('hidden');
-
-            const axisGroup = document.createElement('div');
-            axisGroup.className = 'image-toolbar-group cube-axis-group';
-
-            const xSelect = createAxisSelect(axes, state.xAxis);
-            xSelect.addEventListener('change', () => {
-                this._setCubeDisplayAxis(hdu, state, 'xAxis', Number(xSelect.value));
-            });
-            const ySelect = createAxisSelect(axes, state.yAxis);
-            ySelect.addEventListener('change', () => {
-                this._setCubeDisplayAxis(hdu, state, 'yAxis', Number(ySelect.value));
-            });
-            axisGroup.append(
-                createLabeledControl('X', xSelect),
-                createLabeledControl('Y', ySelect),
-            );
-            this.cubeControlsHost.appendChild(axisGroup);
-
-            const sliceAxes = axes.filter((axis) => axis.index !== state.xAxis && axis.index !== state.yAxis);
-            sliceAxes.forEach((axis) => {
-                this.cubeControlsHost.appendChild(this._createCubeAxisControl(hdu, state, axis));
-            });
-        }
-
-        _createCubeAxisControl(hdu, state, axis) {
-            const row = document.createElement('div');
-            row.className = 'cube-axis-row';
-
-            const axisLabel = document.createElement('span');
-            axisLabel.className = 'cube-axis-label';
-            axisLabel.textContent = axisDisplayName(axis);
-
-            const modeSelect = document.createElement('select');
-            modeSelect.className = 'image-toolbar-select cube-mode-select';
-            [
-                ['sum', 'Sum'],
-                ['slice', 'Slice'],
-            ].forEach(([value, label]) => {
-                const option = document.createElement('option');
-                option.value = value;
-                option.textContent = label;
-                modeSelect.appendChild(option);
-            });
-            modeSelect.value = state.collapse?.axis === axis.index ? 'sum' : 'slice';
-            modeSelect.addEventListener('change', () => {
-                if (modeSelect.value === 'slice') {
-                    if (state.collapse?.axis === axis.index) {
-                        state.slices[axis.index] = clampInteger(state.collapse.start, 0, axis.size - 1);
-                    }
-                    state.collapse = null;
-                } else {
-                    state.collapse = {
-                        axis: axis.index,
-                        start: 0,
-                        end: axis.size - 1,
-                        method: 'sum',
-                    };
-                }
-                this._sanitizeCubeState(hdu, state);
-                this._renderCubeControls(hdu, state);
-                this._scheduleCubeImageRefresh(hdu, true);
-            });
-
-            row.append(axisLabel, modeSelect);
-            if (state.collapse?.axis === axis.index) {
-                row.appendChild(this._createCollapseRangeControls(hdu, state, axis));
-            } else {
-                row.appendChild(this._createSliceControls(hdu, state, axis));
-            }
-            return row;
-        }
-
-        _createSliceControls(hdu, state, axis) {
-            const controls = document.createElement('div');
-            controls.className = 'cube-range-controls';
-            const value = clampInteger(state.slices[axis.index] ?? 0, 0, axis.size - 1);
-            state.slices[axis.index] = value;
-
-            const range = document.createElement('input');
-            range.className = 'cube-range-input';
-            range.type = 'range';
-            range.min = '0';
-            range.max = String(axis.size - 1);
-            range.step = '1';
-            range.value = String(value);
-
-            const number = document.createElement('input');
-            number.className = 'cube-number-input';
-            number.type = 'number';
-            number.min = '0';
-            number.max = String(axis.size - 1);
-            number.step = '1';
-            number.value = String(value);
-
-            const updateValue = (rawValue, immediate) => {
-                const next = clampInteger(Number(rawValue), 0, axis.size - 1);
-                state.slices[axis.index] = next;
-                range.value = String(next);
-                number.value = String(next);
-                this._scheduleCubeImageRefresh(hdu, immediate);
-            };
-            range.addEventListener('input', () => updateValue(range.value, false));
-            range.addEventListener('change', () => updateValue(range.value, true));
-            number.addEventListener('input', () => updateValue(number.value, false));
-            number.addEventListener('change', () => updateValue(number.value, true));
-
-            controls.append(range, number);
-            return controls;
-        }
-
-        _createCollapseRangeControls(hdu, state, axis) {
-            const controls = document.createElement('div');
-            controls.className = 'cube-range-controls cube-collapse-controls';
-            const collapse = state.collapse;
-
-            const startRange = createRangeInput(axis.size, collapse.start);
-            const endRange = createRangeInput(axis.size, collapse.end);
-            const startNumber = createNumberInput(axis.size, collapse.start);
-            const endNumber = createNumberInput(axis.size, collapse.end);
-
-            const sync = () => {
-                startRange.value = String(state.collapse.start);
-                startNumber.value = String(state.collapse.start);
-                endRange.value = String(state.collapse.end);
-                endNumber.value = String(state.collapse.end);
-            };
-            const updateStart = (rawValue, immediate) => {
-                const start = clampInteger(Number(rawValue), 0, axis.size - 1);
-                state.collapse.start = start;
-                if (state.collapse.end < start) {
-                    state.collapse.end = start;
-                }
-                sync();
-                this._scheduleCubeImageRefresh(hdu, immediate);
-            };
-            const updateEnd = (rawValue, immediate) => {
-                const end = clampInteger(Number(rawValue), 0, axis.size - 1);
-                state.collapse.end = end;
-                if (state.collapse.start > end) {
-                    state.collapse.start = end;
-                }
-                sync();
-                this._scheduleCubeImageRefresh(hdu, immediate);
-            };
-
-            startRange.addEventListener('input', () => updateStart(startRange.value, false));
-            startRange.addEventListener('change', () => updateStart(startRange.value, true));
-            startNumber.addEventListener('input', () => updateStart(startNumber.value, false));
-            startNumber.addEventListener('change', () => updateStart(startNumber.value, true));
-            endRange.addEventListener('input', () => updateEnd(endRange.value, false));
-            endRange.addEventListener('change', () => updateEnd(endRange.value, true));
-            endNumber.addEventListener('input', () => updateEnd(endNumber.value, false));
-            endNumber.addEventListener('change', () => updateEnd(endNumber.value, true));
-
-            controls.append(startRange, endRange, startNumber, endNumber);
-            return controls;
         }
 
         _setCubeDisplayAxis(hdu, state, key, axisIndex) {
@@ -915,7 +959,6 @@
             state.spectrumFrame = null;
             state.spectrumSelection = null;
             this._sanitizeCubeState(hdu, state);
-            this._renderCubeControls(hdu, state);
             this._renderSpectrumPanel(hdu, state);
             this._scheduleCubeImageRefresh(hdu, true);
         }
@@ -932,7 +975,10 @@
                 this.imagePane.classList.remove('hidden');
                 void this._renderImage(hdu, hdu.index, { preserveImage: true }).catch((error) => {
                     if (this.selectedIndex === hdu.index) {
-                        this._showPlaceholder(error instanceof Error ? error.message : String(error));
+                        this._showPlaceholder(
+                            error instanceof Error ? error.message : String(error),
+                            () => this._scheduleCubeImageRefresh(hdu, true)
+                        );
                     }
                 });
             };
@@ -1120,9 +1166,7 @@
             const collapseLabel = document.createElement('span');
             collapseLabel.className = 'cube-spectrum-collapse-label';
             if (state.collapse?.axis === state.spectralAxis) {
-                collapseLabel.textContent = `${state.collapse.method} slice ID ${state.collapse.start}-${state.collapse.end}`;
-            } else if (typeof state.slices[state.spectralAxis] === 'number') {
-                collapseLabel.textContent = `slice ID ${state.slices[state.spectralAxis]}`;
+                collapseLabel.textContent = `${state.collapse.method} of slices ${state.collapse.start}-${state.collapse.end}`;
             }
 
             const hoverReadout = document.createElement('span');
@@ -1131,18 +1175,36 @@
             this._renderSpectrumHoverReadout(state);
 
             const sliceScrollControls = this._createSpectrumSliceScrollControls(hdu, state);
+            const extraAxisControls = this._createExtraAxisControls(hdu, state);
+            const displayAxisControls = this._createDisplayAxisControls(hdu, state);
 
-            this.spectrumToolbar.append(
+            // Two rows rather than one long strip: what you can change on top, what the cube is
+            // currently telling you underneath. Everything on the top row is grouped by what it
+            // acts on -- the axes, the sample, the visible range -- with the groups separated.
+            const axisGroup = createToolbarGroup('cube-spectrum-group', [
                 axisLabel,
                 frameControls,
+                displayAxisControls,
+                extraAxisControls,
+            ]);
+            const sampleGroup = createToolbarGroup('cube-spectrum-group', [
                 createLabeledControl('Aperture Radius', radiusInput),
-                axisRangeControls,
                 lockButton,
-                collapseLabel,
-                hoverReadout,
+            ]);
+            const rangeGroup = createToolbarGroup('cube-spectrum-group', [
                 sliceScrollControls,
-                readout,
-            );
+                axisRangeControls,
+            ]);
+
+            const controlRow = document.createElement('div');
+            controlRow.className = 'cube-spectrum-controls';
+            controlRow.append(axisGroup, sampleGroup, rangeGroup);
+
+            const readoutRow = document.createElement('div');
+            readoutRow.className = 'cube-spectrum-readouts';
+            readoutRow.append(hoverReadout, collapseLabel, readout);
+
+            this.spectrumToolbar.append(controlRow, readoutRow);
             this._drawSpectrum();
         }
 
@@ -1172,6 +1234,76 @@
             return controls;
         }
 
+        /**
+         * Which two axes are on screen. Only offered when there is an actual choice, i.e. the
+         * cube has more than two non-singleton axes, so an ordinary image never sees this.
+         */
+        _createDisplayAxisControls(hdu, state) {
+            const controls = document.createElement('div');
+            controls.className = 'cube-display-axis-controls';
+            const axes = getActiveAxes(hdu);
+            if (axes.length <= 2) {
+                controls.classList.add('hidden');
+                return controls;
+            }
+
+            const xSelect = createAxisSelect(axes, state.xAxis);
+            xSelect.addEventListener('change', () => {
+                this._setCubeDisplayAxis(hdu, state, 'xAxis', Number(xSelect.value));
+            });
+            const ySelect = createAxisSelect(axes, state.yAxis);
+            ySelect.addEventListener('change', () => {
+                this._setCubeDisplayAxis(hdu, state, 'yAxis', Number(ySelect.value));
+            });
+
+            controls.append(createLabeledControl('X', xSelect), createLabeledControl('Y', ySelect));
+            return controls;
+        }
+
+        /**
+         * A 4-D cube has one axis that is neither displayed nor spectral — Stokes, most often.
+         * The spectrum panel only owns the spectral axis, so without this control that axis stays
+         * pinned to plane 0 and the remaining planes are unreachable.
+         */
+        _createExtraAxisControls(hdu, state) {
+            const controls = document.createElement('div');
+            controls.className = 'cube-extra-axis-controls';
+            const extraAxes = getActiveAxes(hdu).filter((axis) => (
+                axis.index !== state.xAxis
+                && axis.index !== state.yAxis
+                && axis.index !== state.spectralAxis
+                && axis.index !== state.collapse?.axis
+            ));
+            if (!extraAxes.length) {
+                controls.classList.add('hidden');
+                return controls;
+            }
+
+            extraAxes.forEach((axis) => {
+                const value = clampInteger(state.slices[axis.index] ?? 0, 0, axis.size - 1);
+                state.slices[axis.index] = value;
+
+                const input = document.createElement('input');
+                input.className = 'cube-number-input cube-extra-axis-input';
+                input.type = 'number';
+                input.min = '0';
+                input.max = String(axis.size - 1);
+                input.step = '1';
+                input.value = String(value);
+                input.title = `Plane index along ${axis.ctype || axis.label} (0-${axis.size - 1})`;
+                input.addEventListener('change', () => {
+                    state.slices[axis.index] = clampInteger(Number(input.value), 0, axis.size - 1);
+                    this._renderSpectrumPanel(hdu, state);
+                    this._scheduleCubeImageRefresh(hdu, true);
+                    this._scheduleSpectrumPreview(hdu, state, true);
+                });
+
+                const name = axis.ctype || axis.label || `NAXIS${axis.fitsIndex || axis.index + 1}`;
+                controls.appendChild(createLabeledControl(`${name} (0-${axis.size - 1})`, input));
+            });
+            return controls;
+        }
+
         _createSpectrumSliceScrollControls(hdu, state) {
             const controls = document.createElement('div');
             controls.className = 'cube-spectrum-slice-scroll-controls';
@@ -1181,15 +1313,19 @@
                 this._setSpectrumSlice(hdu, state, current - 1);
             });
             previous.classList.add('cube-spectrum-slice-scroll-button');
-            previous.title = 'Previous slice ID';
+            previous.title = 'Previous slice';
             previous.disabled = current <= 0;
+
+            const position = document.createElement('span');
+            position.className = 'cube-spectrum-slice-position';
+            position.textContent = `slice ${current} / ${Math.max(0, size - 1)}`;
             const next = createActionButton('>', () => {
                 this._setSpectrumSlice(hdu, state, current + 1);
             });
             next.classList.add('cube-spectrum-slice-scroll-button');
-            next.title = 'Next slice ID';
+            next.title = 'Next slice';
             next.disabled = current >= size - 1;
-            controls.append(previous, next);
+            controls.append(previous, position, next);
             return controls;
         }
 
@@ -1582,23 +1718,43 @@
             return visibleRange.start + clampInteger((offset / plotWidth) * visibleCount - 0.5, 0, Math.max(0, visibleCount - 1));
         }
 
-        _hideCubeControls() {
-            this.cubeControlsHost.classList.add('hidden');
-            this.cubeControlsHost.innerHTML = '';
-        }
-
         _hideAllDataPanes() {
             this.dataPlaceholder.classList.add('hidden');
             this.imagePane.classList.add('hidden');
             this.imagePreview.clear();
-            this._hideCubeControls();
             this._hideSpectrumPanel();
             this.tablePane.classList.add('hidden');
         }
 
-        _showPlaceholder(text) {
+        /**
+         * Progress bar shown while a table page is being read. It lives inside the table pane
+         * and is absolutely positioned, so it overlays the top edge without taking part in
+         * layout -- as a flex child of the info row it pushed that row down and made the header
+         * jump every time a request started.
+         */
+        _setDataLoading(active, message) {
+            if (!this.loadingBar) {
+                this.loadingBar = document.createElement('div');
+                this.loadingBar.className = 'loading-bar hidden';
+                this.loadingBar.setAttribute('role', 'progressbar');
+                this.tablePane.appendChild(this.loadingBar);
+            }
+            this.loadingBar.classList.toggle('hidden', !active);
+            this.loadingBar.setAttribute('aria-hidden', String(!active));
+            if (active && message) {
+                this.loadingBar.setAttribute('aria-label', message);
+            }
+        }
+
+        _showPlaceholder(text, retry) {
             this._hideAllDataPanes();
+            // Setting textContent first clears any previous retry button.
             this.dataPlaceholder.textContent = text;
+            if (typeof retry === 'function') {
+                const retryButton = createActionButton('Retry', () => retry());
+                retryButton.classList.add('placeholder-retry');
+                this.dataPlaceholder.appendChild(retryButton);
+            }
             this.dataPlaceholder.classList.remove('hidden');
         }
 
@@ -1627,8 +1783,10 @@
                     searchInputValue: '',
                     searchDebounceHandle: 0,
                     sort: null,
+                    tableNotice: '',
                     requestToken: 0,
                     rows: [],
+                    rowIndices: null,
                     totalRows: 0,
                     totalMatchedRows: 0,
                     meta: null,
@@ -1728,6 +1886,8 @@
                         defaultScaleMode: result.defaultScaleMode,
                         defaultStretch: result.defaultStretch,
                         wcs: result.wcs,
+                        bayer: result.bayer || null,
+                        downsample: result.downsample || 1,
                         displayAxes: result.displayAxes,
                         sliceAxes: result.sliceAxes || [],
                         collapse: result.collapse || null,
@@ -1796,16 +1956,27 @@
     }
 
     function createAxisSelect(axes, selectedIndex) {
-        const select = document.createElement('select');
-        select.className = 'image-toolbar-select cube-axis-select';
-        axes.forEach((axis) => {
-            const option = document.createElement('option');
-            option.value = String(axis.index);
-            option.textContent = axisDisplayName(axis);
-            option.selected = axis.index === selectedIndex;
-            select.appendChild(option);
-        });
-        return select;
+        return window.createFitsSelect(
+            axes.map((axis) => [String(axis.index), axisDisplayName(axis)]),
+            {
+                className: 'image-toolbar-select cube-axis-select',
+                ariaLabel: 'Display axis',
+                value: String(selectedIndex),
+            }
+        );
+    }
+
+    function createToolbarGroup(className, children) {
+        const group = document.createElement('div');
+        group.className = className;
+        // Skip groups whose contents are all hidden, so an empty separator never appears.
+        const visible = children.filter((child) => child && !child.classList.contains('hidden'));
+        if (!visible.length) {
+            group.classList.add('hidden');
+            return group;
+        }
+        group.append(...visible);
+        return group;
     }
 
     function createLabeledControl(labelText, control) {
@@ -1818,27 +1989,7 @@
         return label;
     }
 
-    function createRangeInput(size, value) {
-        const input = document.createElement('input');
-        input.className = 'cube-range-input';
-        input.type = 'range';
-        input.min = '0';
-        input.max = String(size - 1);
-        input.step = '1';
-        input.value = String(value);
-        return input;
-    }
 
-    function createNumberInput(size, value) {
-        const input = document.createElement('input');
-        input.className = 'cube-number-input';
-        input.type = 'number';
-        input.min = '0';
-        input.max = String(size - 1);
-        input.step = '1';
-        input.value = String(value);
-        return input;
-    }
 
     function isCubeHdu(hdu) {
         const activeAxes = getActiveAxes(hdu);
@@ -1847,6 +1998,15 @@
 
     function getDataHdus(manifest) {
         return manifest.hdus.filter((hdu) => hdu.hasData);
+    }
+
+    // Tile-compressed images live in a BINTABLE whose own NAXIS describes the tile table, not the
+    // picture. Report the real image shape from the Z* keywords instead.
+    function formatHduDimensions(hdu) {
+        if (hdu.compressedImage && hdu.compressedImage.dimensions.length) {
+            return hdu.compressedImage.dimensions.join('x');
+        }
+        return hdu.dimensions.length ? hdu.dimensions.join('x') : '-';
     }
 
     function getAxes(hdu) {
@@ -1894,10 +2054,10 @@
     }
 
     function axisDisplayName(axis) {
-        if (axis.label) {
-            return `${axis.label} (${axis.size})`;
-        }
-        return `NAXIS${axis.fitsIndex || axis.index + 1} (${axis.size})`;
+        // Compact enough for a toolbar select: the CTYPE is what identifies the axis, and
+        // repeating "NAXIS3 FREQ [Hz]" in full crowds everything else off the row.
+        const name = (axis.ctype || '').trim() || `NAXIS${axis.fitsIndex || axis.index + 1}`;
+        return `${name} (${axis.size})`;
     }
 
     function spectrumAxisTitle(axis) {
@@ -2241,7 +2401,16 @@
         if ((absolute !== 0 && absolute < 0.001) || absolute >= 10000) {
             return value.toExponential(2).replace(/\.?0+e/, 'e');
         }
-        return value.toPrecision(4).replace(/\.?0+$/, '');
+        return trimTrailingZeros(value.toPrecision(4));
+    }
+
+    // Only strip zeros that sit after a decimal point. A blanket /\.?0+$/ turned integers such as
+    // 1000 into "1" and 1500 into "15" on the spectrum's flux axis.
+    function trimTrailingZeros(text) {
+        if (!text.includes('.')) {
+            return text;
+        }
+        return text.replace(/\.?0+$/, '');
     }
 
     function humanFileSize(bytes) {
@@ -2269,6 +2438,10 @@
     }
 
     const editor = new FitsEditor();
+    // Exposed for tests: the RPC timeout and the loading indicator have no UI trigger of their
+    // own that a headless harness can drive.
+    window.__fitsRpc = editor.rpc;
+    window.__fitsEditor = editor;
 
     window.addEventListener('message', async (event) => {
         const { type, body } = event.data || {};

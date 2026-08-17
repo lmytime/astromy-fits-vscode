@@ -10,7 +10,15 @@ MyFits is a Visual Studio Code extension for previewing astronomical FITS files 
 
 ## Current Release
 
-Version `0.5.0` adds the first interactive FITS DataCube preview workflow. Cube preview is still under heavy development, so behavior and UI may change quickly while the feature matures.
+Version `0.6.0` is a correctness pass over the FITS reader and a rebuild of the interface.
+
+Header, table and WCS parsing were checked against real archive data and, where a reference
+exists, against astropy: the tile-compression decoder and the pixel-to-sky transform both agree
+with it exactly on every file tested. Tile-compressed images, Bayer colour frames and CSV export
+are new, and files larger than the preview budget are sampled down or paged from disk rather than
+refused. See the [changelog](CHANGELOG.md) for the full list.
+
+Cube preview remains under active development, so its behavior and UI may still change.
 
 ## Supported Files
 
@@ -21,12 +29,26 @@ MyFits registers a custom editor for common FITS-related extensions, including:
 - `.pi`, `.pha`, `.evt`, `.img`, `.lc`
 - `.dph`, `.hk`, `.mkf`, `.cat`
 
+Tile-compressed images (`ZIMAGE = T`) are decoded and previewed like any other image: `RICE_1`,
+`GZIP_1`, `GZIP_2`, `PLIO_1` and uncompressed tiles are supported. `HCOMPRESS_1` is not decoded
+yet and says so rather than showing a blank preview.
+
+Large files are not refused. Headers open instantly at any size, images past the preview budget
+are shown decimated (the status bar says so), and tables past the memory budget are paged
+straight from disk -- only whole-table filtering and sorting need the table in memory.
+
 ## Features
 
 ### HDU Browser and Headers
 
 - Inspect all HDUs in a file, including primary HDUs, image extensions, binary tables, and ASCII tables.
-- Search FITS header cards quickly.
+- Search FITS header cards quickly, with a match counter and a `Copy` button for the visible cards.
+- Sort, filter and page through tables, and export the current view to CSV.
+- Operate the dropdowns from the keyboard: arrows to move, `Home`/`End` to jump, `Enter` to
+  choose, `Escape` to dismiss.
+- Navigate the HDU tree from the keyboard; the image viewer supports arrow-key panning and
+  `+`/`-`/`F`/`1` zoom.
+- Open multi-extension files on the first HDU that actually holds previewable data.
 - Resize or collapse the HDU tree/header area.
 - Automatically collapse the HDU tree/header area when the file has only one HDU with data, while keeping the top header clickable for reopening.
 
@@ -35,9 +57,13 @@ MyFits registers a custom editor for common FITS-related extensions, including:
 - Preview image HDUs with a built-in VS Code-native viewer.
 - Zoom, pan, fit-to-view, and use pixel-preserving scale controls.
 - Switch colormaps, invert colors, and adjust stretch/scale modes.
+- Preview Bayer colour-filter-array frames (`BAYERPAT`) in colour. The control appears only for
+  mosaic frames and offers colour or mono; colour merges each 2x2 cell into one pixel.
 - Use ZScale, percentile presets, or Min/Max display scaling.
-- Read pixel coordinates and values from the status bar.
-- Show RA/Dec readout for supported linear celestial WCS pairs.
+- Read pixel coordinates and values from the status bar, including `BUNIT` when the header has one.
+- Show RA/Dec readout for supported linear celestial WCS pairs, labelled with the frame the header
+  declares (`RADESYS`/`EQUINOX`). Click the readout to switch between decimal degrees and
+  sexagesimal.
 
 Image data:
 <div style='text-align:center'>
@@ -46,7 +72,8 @@ Image data:
 
 ### FITS DataCube Preview
 
-Cube preview is new in `0.5.0` and is still under heavy development.
+Cube preview arrived in `0.5.0` and is still developing, though `0.6.0` made cube slices and
+spectra substantially faster and restored the display-axis selection.
 
 <div style='text-align:center'>
 <img src="https://github.com/lmytime/astromy-fits-vscode/raw/HEAD/media/cube_example_MyFits.jpg">
@@ -74,11 +101,12 @@ Current cube support includes:
 
 Limitations in the current cube preview:
 
-- Cube preview is still under heavy development and should be treated as experimental.
-- The UI currently focuses on inspection, not exporting or writing collapsed FITS products.
-- Collapse in the cube UI is currently sum-based.
-- Very large cubes may still hit preview limits or take time to sample, especially with large apertures.
-- WCS support is intentionally conservative; non-celestial display axes keep pixel/value readout rather than forcing incorrect RA/Dec.
+- Cube preview is still developing and should be treated as evolving rather than settled.
+- The UI focuses on inspection: it does not export or write collapsed FITS products.
+- Collapse in the cube UI is sum-based.
+- Sampling a large aperture over a long spectral axis still takes time, since every channel is read.
+- WCS support is deliberately conservative; non-celestial display axes keep the pixel/value readout
+  rather than forcing an incorrect RA/Dec.
 
 ### Table Preview
 
@@ -89,6 +117,10 @@ Limitations in the current cube preview:
 - Change page size.
 - Sort by clicking table column headers.
 - Keep the table header fixed while scrolling.
+- Read the row's number in the file from the leading index column.
+- Export the current view -- the active filter, in the active sort order -- to CSV.
+- Browse tables too large to hold in memory: pages are read straight from disk, and only the
+  whole-table operations (free-text filter and sort) are unavailable for those.
 
 Table data:
 <div style='text-align:center'>

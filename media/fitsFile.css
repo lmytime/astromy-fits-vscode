@@ -47,6 +47,16 @@ body,
     min-height: 0 !important;
     opacity: 0;
     overflow: hidden;
+    /* visibility, not just zero height: otherwise the collapsed tree and header search stay in
+       the tab order and Tab lands on controls the user cannot see. */
+    visibility: hidden;
+}
+
+.left-container tr:focus-visible,
+.title:focus-visible,
+.image-viewport:focus-visible {
+    outline: 2px solid var(--vscode-focusBorder);
+    outline-offset: -2px;
 }
 
 .left-container {
@@ -224,20 +234,189 @@ footer a {
     z-index: 2;
 }
 
+.cube-spectrum-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+}
+
+.cube-spectrum-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 12px;
+    border-radius: 4px;
+    background-color: var(--vscode-editorWidget-background);
+}
+
+.cube-spectrum-group .image-toolbar-label-text {
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+.cube-axis-select {
+    max-width: 190px;
+}
+
+.cube-spectrum-readouts {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    min-height: 16px;
+    color: var(--vscode-descriptionForeground);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+
+.cube-spectrum-slice-position {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.cube-display-axis-controls,
+.cube-extra-axis-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.cube-extra-axis-input {
+    width: 64px;
+}
+
+.data-placeholder {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+}
+
+.placeholder-retry {
+    align-self: flex-start;
+}
+
+/*
+ * Indeterminate loading bar.
+ *
+ * Two segments sweeping at different rates read as "working" without implying a percentage.
+ * Only `transform` is animated -- it is compositor-driven, so the sweep stays smooth while the
+ * extension host is busy decoding a tile or a table page, which is exactly when a bar animated
+ * with `width` or `left` would stutter. The bar is absolutely positioned so it never takes part
+ * in layout: as an in-flow element it pushed the info row down and made the header jump each
+ * time a request started.
+ */
+.loading-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    overflow: hidden;
+    pointer-events: none;
+    z-index: 6;
+    background-color: var(--vscode-editorWidget-border);
+}
+
+.loading-bar::before,
+.loading-bar::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    transform-origin: left center;
+    will-change: transform;
+    background: linear-gradient(
+        90deg,
+        transparent 0%,
+        var(--vscode-progressBar-background, var(--vscode-focusBorder)) 35%,
+        var(--vscode-progressBar-background, var(--vscode-focusBorder)) 65%,
+        transparent 100%
+    );
+}
+
+.loading-bar::before {
+    animation: loading-bar-sweep 2s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.loading-bar::after {
+    /*
+     * The same sweep, started half a cycle early via a negative delay so it is already in
+     * flight on the first frame. Each segment is on the track for roughly 85% of a cycle, so a
+     * half-cycle offset means one is always visible -- an earlier version used two different
+     * animations and left a 950ms gap where the bar showed nothing and read as stalled.
+     */
+    animation: loading-bar-sweep 2s cubic-bezier(0.45, 0.05, 0.55, 0.95) -1s infinite;
+    opacity: 0.5;
+}
+
+@keyframes loading-bar-sweep {
+    0% { transform: translateX(-60%) scaleX(0.6); }
+    50% { transform: translateX(50%) scaleX(0.85); }
+    100% { transform: translateX(160%) scaleX(0.6); }
+}
+
+/* Larger, centred variant used inside the image loading overlay. */
+.image-loading .loading-bar {
+    position: relative;
+    width: min(240px, 60%);
+    height: 3px;
+    border-radius: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .loading-bar::before,
+    .loading-bar::after {
+        animation: none;
+    }
+    .loading-bar::before {
+        transform: none;
+        opacity: 0.7;
+    }
+    .loading-bar::after {
+        display: none;
+    }
+}
+
+.row-index-header,
+.row-index-cell {
+    width: 1%;
+    white-space: nowrap;
+    text-align: right;
+    padding-right: 10px;
+    color: var(--vscode-descriptionForeground);
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+}
+
+.row-index-header {
+    text-align: right;
+}
+
+.table-notice {
+    padding: 6px 8px;
+    margin-bottom: 4px;
+    border-radius: 4px;
+    color: var(--vscode-inputValidation-warningForeground, var(--vscode-descriptionForeground));
+    background-color: var(--vscode-inputValidation-warningBackground, var(--vscode-editorWidget-background));
+    border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-editorWidget-border));
+    font-size: 12px;
+}
+
+.table-export-button {
+    white-space: nowrap;
+}
+
+.header-match-count {
+    color: var(--vscode-descriptionForeground);
+    font-size: 11px;
+    white-space: nowrap;
+}
+
 .search-input {
     flex: 1;
     min-width: 180px;
-    padding: 4px 8px;
-    border-radius: 4px;
-    border: 1px solid var(--vscode-editorWidget-border);
-    background-color: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-}
-
-.search-input:focus,
-.scale-select:focus,
-.image-toolbar-select:focus {
-    outline: 1px solid var(--vscode-focusBorder);
 }
 
 .placeholder {
@@ -245,10 +424,6 @@ footer a {
     padding: 16px;
     border-radius: 4px;
     background-color: var(--vscode-editorWidget-background);
-}
-
-.hidden {
-    display: none !important;
 }
 
 .right-container pre,
@@ -289,7 +464,10 @@ footer a {
 .image-pane {
     flex: 1;
     min-width: 0;
-    min-height: 320px;
+    /* min-height must stay 0 so the pane can shrink inside the overflow:hidden bottom
+       container. A fixed 320px floor made the status bar (pixel value, RA/Dec) and the whole
+       cube spectrum panel overflow and get clipped in short editor panes. */
+    min-height: 0;
     display: flex;
     flex-direction: column;
     border: 0;
@@ -315,42 +493,273 @@ footer a {
     flex-wrap: wrap;
 }
 
+/*
+ * Controls.
+ *
+ * Everything below opts out of the platform widget with `appearance: none` and is rebuilt from
+ * the same handful of tokens, so a select, a button and a number field share one height, one
+ * radius, one border and one focus ring. Left native, they render three different heights and
+ * three different corner radii on macOS alone, and none of them follow the editor theme.
+ */
+.image-toolbar-button,
+.action-button,
+.image-toolbar-select,
+.scale-select,
+input.search-input,
+input.cube-number-input,
+input.cube-range-input {
+    -webkit-appearance: none;
+    appearance: none;
+    box-sizing: border-box;
+    min-height: 26px;
+    border-radius: 5px;
+    border: 1px solid var(--vscode-editorWidget-border);
+    background-color: var(--vscode-editorWidget-background);
+    color: var(--vscode-editor-foreground);
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1.2;
+    /* Colour only: transitioning geometry would make the toolbar shuffle on hover. */
+    transition: background-color 90ms ease, border-color 90ms ease;
+}
+
 .image-toolbar-button,
 .action-button {
     width: auto !important;
     display: inline-flex !important;
     align-items: center;
     justify-content: center;
-    min-height: 28px;
-    border-radius: 4px;
-    border: 1px solid var(--vscode-editorWidget-border);
-    background: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-    padding: 4px 10px;
-    line-height: 1.2;
+    padding: 3px 10px;
+    cursor: pointer;
+    user-select: none;
+    font-weight: 500;
 }
 
-.image-toolbar-button.is-active {
-    background: var(--vscode-button-background);
+.image-toolbar-button:hover:not(:disabled),
+.action-button:hover:not(:disabled) {
+    background-color: var(--vscode-list-hoverBackground);
+    border-color: var(--vscode-focusBorder);
+}
+
+.image-toolbar-button:active:not(:disabled),
+.action-button:active:not(:disabled) {
+    /* A hairline nudge instead of a transform, so neighbours never reflow. */
+    background-color: var(--vscode-list-activeSelectionBackground);
+    color: var(--vscode-list-activeSelectionForeground);
+}
+
+.image-toolbar-button.is-active,
+.action-button.is-active {
+    background-color: var(--vscode-button-background);
     color: var(--vscode-button-foreground);
     border-color: var(--vscode-button-background);
 }
 
-.image-toolbar-select {
+.image-toolbar-select,
+.scale-select {
     width: auto !important;
-    display: inline-block !important;
-    min-height: 28px;
-    border-radius: 4px;
-    border: 1px solid var(--vscode-editorWidget-border);
-    background: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-    padding: 4px 8px;
+    display: inline-flex !important;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    padding: 3px 8px;
+    user-select: none;
+    white-space: nowrap;
 }
 
-.image-toolbar-button:hover,
-.action-button:hover {
-    background: var(--vscode-list-hoverBackground);
+.image-toolbar-select:hover,
+.scale-select:hover {
+    border-color: var(--vscode-focusBorder);
 }
+
+/*
+ * Listbox replacing the native select. The platform draws a native select's option list itself,
+ * so the open menu arrives in the system font and colours no matter what the closed control
+ * looks like; these are ordinary elements, so the menu matches the editor.
+ */
+.app-select {
+    position: relative;
+}
+
+.app-select-label {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.app-select-chevron {
+    flex: 0 0 auto;
+    width: 0;
+    height: 0;
+    margin-left: auto;
+    border-left: 3.5px solid transparent;
+    border-right: 3.5px solid transparent;
+    border-top: 4px solid currentColor;
+    opacity: 0.75;
+    transition: transform 120ms ease;
+}
+
+.app-select.is-open .app-select-chevron {
+    transform: rotate(180deg);
+}
+
+.app-select.is-open {
+    border-color: var(--vscode-focusBorder);
+}
+
+.app-select.is-disabled {
+    opacity: 0.4;
+    pointer-events: none;
+}
+
+/*
+ * Fixed rather than absolute: the toolbars sit inside panes that clip their overflow, so a menu
+ * positioned within the control would be cut off. Placement is computed against the viewport
+ * when the menu opens, and any scroll or resize dismisses it.
+ */
+.app-select-menu {
+    position: fixed;
+    z-index: 40;
+    min-width: 120px;
+    max-height: 260px;
+    overflow-y: auto;
+    padding: 4px;
+    border-radius: 6px;
+    border: 1px solid var(--vscode-editorWidget-border);
+    background-color: var(--vscode-editorWidget-background);
+    color: var(--vscode-editor-foreground);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+    font-size: 12px;
+}
+
+.app-select-option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px 5px 22px;
+    border-radius: 4px;
+    cursor: pointer;
+    white-space: nowrap;
+    position: relative;
+}
+
+.app-select-option.is-active {
+    background-color: var(--vscode-list-hoverBackground);
+}
+
+.app-select-option.is-selected {
+    color: var(--vscode-editor-foreground);
+    font-weight: 600;
+}
+
+/* A tick in the gutter, so the current choice is readable without relying on weight alone. */
+.app-select-option.is-selected::before {
+    content: '';
+    position: absolute;
+    left: 8px;
+    top: 50%;
+    width: 4px;
+    height: 8px;
+    margin-top: -5px;
+    border-right: 1.5px solid var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    border-bottom: 1.5px solid var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    transform: rotate(40deg);
+}
+
+.app-select-option.is-active.is-selected {
+    background-color: var(--vscode-list-activeSelectionBackground);
+    color: var(--vscode-list-activeSelectionForeground);
+}
+
+input.search-input,
+input.cube-number-input {
+    /* `width: auto` undoes the base stylesheet's `width: 100%` for in-toolbar fields. */
+    width: auto;
+    padding: 3px 8px;
+}
+
+.search-input::placeholder {
+    color: var(--vscode-input-placeholderForeground, var(--vscode-descriptionForeground));
+}
+
+/* The platform spinners are a different size and colour in every browser build. */
+.cube-number-input::-webkit-outer-spin-button,
+.cube-number-input::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
+input.cube-number-input {
+    -moz-appearance: textfield;
+}
+
+/* Search fields draw their own clear button; ours would sit on top of the border radius. */
+.search-input::-webkit-search-decoration,
+.search-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+}
+
+.image-toolbar-button:focus-visible,
+.action-button:focus-visible,
+.image-toolbar-select:focus-visible,
+.scale-select:focus-visible,
+input.search-input:focus-visible,
+input.cube-number-input:focus-visible,
+input.cube-range-input:focus-visible,
+input.search-input:focus,
+input.cube-number-input:focus,
+.image-toolbar-select:focus,
+.scale-select:focus {
+    outline: 1px solid var(--vscode-focusBorder);
+    outline-offset: -1px;
+    border-color: var(--vscode-focusBorder);
+}
+
+.image-toolbar-button:disabled,
+.action-button:disabled,
+.image-toolbar-select:disabled,
+input.cube-number-input:disabled {
+    opacity: 0.4;
+    cursor: default;
+}
+
+/* Range slider: a flat track with a round thumb, rather than three platform designs. */
+input.cube-range-input {
+    min-height: 0;
+    height: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 2px;
+    background-color: var(--vscode-editorWidget-border);
+    cursor: pointer;
+}
+
+.cube-range-input::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 0;
+    background-color: var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    cursor: grab;
+}
+
+.cube-range-input::-moz-range-thumb {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    border: 0;
+    background-color: var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    cursor: grab;
+}
+
+.cube-range-input::-moz-range-track {
+    height: 4px;
+    border-radius: 2px;
+    background-color: var(--vscode-editorWidget-border);
+}
+
+
 
 .image-toolbar-label {
     display: inline-flex;
@@ -365,38 +774,9 @@ footer a {
     letter-spacing: 0.04em;
 }
 
-.cube-controls {
-    display: flex;
-    align-items: center;
-    gap: 8px 12px;
-    flex-wrap: wrap;
-    padding: 6px 12px;
-    border-bottom: 1px solid var(--vscode-editorWidget-border);
-    background-color: var(--vscode-editor-background);
-    flex-shrink: 0;
-}
 
-.cube-axis-group {
-    padding-right: 4px;
-}
 
-.cube-axis-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-    flex-wrap: wrap;
-}
 
-.cube-axis-label {
-    max-width: 180px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--vscode-descriptionForeground);
-    font-size: 12px;
-    font-family: SFMono-Regular, Consolas, "Liberation Mono", Menlo, Courier, monospace;
-}
 
 .cube-field {
     min-width: 0;
@@ -406,48 +786,21 @@ footer a {
     max-width: 180px;
 }
 
-.cube-mode-select {
-    max-width: 92px;
-}
 
-.cube-range-controls {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 180px;
-    max-width: min(360px, 100%);
-    flex: 1 1 220px;
-}
 
-.cube-collapse-controls {
-    flex-wrap: wrap;
-}
 
-.cube-range-input {
-    min-width: 110px;
-    flex: 1 1 120px;
-    accent-color: var(--vscode-button-background);
-}
 
 .cube-number-input {
     width: 64px !important;
-    min-height: 28px;
-    border-radius: 4px;
-    border: 1px solid var(--vscode-editorWidget-border);
-    background: var(--vscode-editorWidget-background);
-    color: var(--vscode-editor-foreground);
-    padding: 3px 6px;
-}
-
-.cube-number-input:focus {
-    outline: 1px solid var(--vscode-focusBorder);
 }
 
 .cube-spectrum-panel {
     display: flex;
     flex-direction: column;
-    flex: 0 0 auto;
-    min-height: 110px;
+    /* Shrinkable: the inline height set by the drag handle is a preference, not a floor. A hard
+       110px floor pushed the image status bar out of the pane in short editors. */
+    flex: 0 1 auto;
+    min-height: 0;
     max-height: 55%;
     border-top: 1px solid var(--vscode-editorWidget-border);
     background-color: var(--vscode-editor-background);
@@ -464,9 +817,9 @@ footer a {
 
 .cube-spectrum-toolbar {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
     padding: 6px 12px;
     border-bottom: 1px solid var(--vscode-editorWidget-border);
     background-color: var(--vscode-editor-background);
@@ -577,9 +930,13 @@ footer a {
     position: absolute;
     inset: 0;
     display: flex;
+    flex-direction: column;
+    gap: 12px;
     align-items: center;
     justify-content: center;
-    background: color-mix(in srgb, var(--vscode-editor-background) 88%, transparent);
+    /* Plain rgba rather than color-mix(), which the declared minimum VS Code version predates. */
+    background: var(--vscode-editor-background);
+    opacity: 0.92;
     color: var(--vscode-editor-foreground);
     font-weight: 600;
     z-index: 4;
@@ -588,8 +945,16 @@ footer a {
     padding: 16px;
 }
 
+.image-loading .loading-bar {
+    width: min(240px, 60%);
+    opacity: 1;
+    border-radius: 2px;
+}
+
 .image-status {
     display: flex;
+    /* The readout is the last thing that should lose space when the pane gets short. */
+    flex: 0 0 auto;
     flex-wrap: wrap;
     gap: 6px 16px;
     align-items: center;
@@ -614,7 +979,17 @@ footer a {
     flex: 0 0 auto;
 }
 
+.image-status-secondary:not(:empty) {
+    cursor: pointer;
+    user-select: none;
+}
+
+.image-status-secondary:not(:empty):hover {
+    color: var(--vscode-foreground);
+}
+
 .table-pane {
+    position: relative;
     flex: 1;
     min-width: 0;
     min-height: 0;
@@ -729,4 +1104,14 @@ mark {
     background-color: rgba(255, 215, 0, 0.4);
     color: inherit;
     padding: 0;
+}
+
+/*
+ * Kept last on purpose. Several toolbar rules below declare `display: ... !important` at the
+ * same specificity as this one, so source order decides: with .hidden earlier, those controls
+ * could never actually be hidden -- which is why the Bayer, colormap and Invert controls kept
+ * showing when they should not have.
+ */
+.hidden {
+    display: none !important;
 }

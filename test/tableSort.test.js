@@ -4,6 +4,11 @@ const {
   sortTableRowIndices,
 } = require('../out/fitsParser.js');
 
+// sortTableRowIndices takes a cell accessor so it can sort a table whose rows are decoded on
+// demand; this adapter keeps the fixture below expressed as plain rows.
+const sortRows = (rowIndices, sort) =>
+  sortTableRowIndices((rowIndex, columnIndex) => table.rows[rowIndex]?.[columnIndex] ?? '', rowIndices, sort);
+
 const table = {
   columns: [
     { index: 1, name: 'ID' },
@@ -19,21 +24,21 @@ const table = {
 };
 
 assert.deepStrictEqual(
-  sortTableRowIndices(table, [0, 1, 2, 3], { columnIndex: 0, direction: 'asc' }),
+  sortRows([0, 1, 2, 3], { columnIndex: 0, direction: 'asc' }),
   [2, 1, 0, 3]
 );
 
 assert.deepStrictEqual(
-  sortTableRowIndices(table, [0, 1, 2, 3], { columnIndex: 0, direction: 'desc' }),
+  sortRows([0, 1, 2, 3], { columnIndex: 0, direction: 'desc' }),
   [3, 0, 1, 2]
 );
 
 assert.deepStrictEqual(
-  sortTableRowIndices(table, [0, 1, 2, 3], { columnIndex: 1, direction: 'asc' }),
+  sortRows([0, 1, 2, 3], { columnIndex: 1, direction: 'asc' }),
   [1, 3, 0, 2]
 );
 
 assert.deepStrictEqual(
-  sortTableRowIndices(table, [0, 1, 2, 3], { columnIndex: 2, direction: 'desc' }),
+  sortRows([0, 1, 2, 3], { columnIndex: 2, direction: 'desc' }),
   [1, 3, 0, 2]
 );

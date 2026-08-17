@@ -1,12 +1,12 @@
 import * as vscode from 'vscode';
 import { Disposable, disposeAll } from './dispose';
 import { getNonce } from './util';
-import { loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
+import { isFitsFile, buildCsvHeader, buildCsvRow, buildTableCsv, describeTableTooLarge, isTableFullyLoaded, readTableRowRange, loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, readTableRow, readTableRowText, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
 
 const DEFAULT_TABLE_PAGE_SIZE = 50;
 const TABLE_PAGE_SIZES = [50, 100, 200, 500];
 
-type RequestMethod = 'getHeaderCards' | 'getImagePreview' | 'getSpectrumPreview' | 'getTableMeta' | 'getTablePage';
+type RequestMethod = 'getHeaderCards' | 'getImagePreview' | 'getSpectrumPreview' | 'getTableMeta' | 'getTablePage' | 'exportTableCsv';
 
 interface RequestMessage {
 	type: 'request';
@@ -55,8 +55,11 @@ class LruCache<K, V> {
 class FitsDocument extends Disposable implements vscode.CustomDocument {
 	public static async create(uri: vscode.Uri, backupId: string | undefined): Promise<FitsDocument> {
 		const dataFile = typeof backupId === 'string' ? vscode.Uri.parse(backupId) : uri;
+		if (!await isFitsFile(dataFile.fsPath)) {
+			return new FitsDocument(uri, emptyManifest(dataFile.fsPath), false);
+		}
 		const manifest = await scanFitsManifest(dataFile.fsPath);
-		return new FitsDocument(uri, manifest);
+		return new FitsDocument(uri, manifest, true);
 	}
 
 	private readonly headerCardsCache = new LruCache<number, string[]>(24);
@@ -67,13 +70,15 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 
 	private constructor(
 		private readonly _uri: vscode.Uri,
-		private readonly _documentData: FitsManifest
+		private readonly _documentData: FitsManifest,
+		private readonly _isFits: boolean
 	) {
 		super();
 	}
 
 	public get uri(): vscode.Uri { return this._uri; }
 	public get documentData(): FitsManifest { return this._documentData; }
+	public get isFits(): boolean { return this._isFits; }
 
 	private readonly _onDidDispose = this._register(new vscode.EventEmitter<void>());
 	public readonly onDidDispose = this._onDidDispose.event;
@@ -115,6 +120,8 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 
 	public async getTablePage(index: number, page: number, pageSize: number, searchTerm: string, sort: TableSortRequest | null): Promise<{
 		rows: string[][];
+		/** Row number of each returned row within the file, so the view can label them. */
+		rowIndices: number[];
 		page: number;
 		pageSize: number;
 		totalRows: number;
@@ -125,15 +132,34 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		const start = Math.max(0, page * pageSize);
 		const end = start + pageSize;
 
+		// A table too large to hold cannot be filtered or sorted, but paging it straight from
+		// disk costs one read per page regardless of how big it is.
+		if (!isTableFullyLoaded(table)) {
+			if (normalizedTerm || sort) {
+				throw new Error(describeTableTooLarge(table));
+			}
+			const rows = await readTableRowRange(table, start, pageSize);
+			return {
+				rows,
+				rowIndices: rows.map((_, offset) => start + offset),
+				page,
+				pageSize,
+				totalRows: table.totalRows,
+				totalMatchedRows: table.totalRows,
+			};
+		}
+
 		if (!normalizedTerm) {
 			this.tableSearchCache.delete(index);
-			const rowIndices = sortTableRowIndices(
+			const rowIndices = this.orderTableRows(
 				table,
-				Array.from({ length: table.rows.length }, (_, rowIndex) => rowIndex),
+				Array.from({ length: table.totalRows }, (_, rowIndex) => rowIndex),
 				sort
 			);
+			const visible = rowIndices.slice(start, end);
 			return {
-				rows: rowIndices.slice(start, end).map(rowIndex => table.rows[rowIndex]),
+				rows: visible.map(rowIndex => readTableRow(table, rowIndex)),
+				rowIndices: visible,
 				page,
 				pageSize,
 				totalRows: table.totalRows,
@@ -142,16 +168,41 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		}
 
 		const matches = this.getMatchingTableRows(index, table, normalizedTerm);
-		const rowIndices = sortTableRowIndices(table, matches, sort);
-		const rows = rowIndices.slice(start, end).map(rowIndex => table.rows[rowIndex]);
+		const ordered = this.orderTableRows(table, matches, sort);
+		const rowIndices = ordered.slice(start, end);
+		const rows = rowIndices.map(rowIndex => readTableRow(table, rowIndex));
 
 		return {
 			rows,
+			rowIndices,
 			page,
 			pageSize,
 			totalRows: table.totalRows,
 			totalMatchedRows: matches.length,
 		};
+	}
+
+	/**
+	 * Row indices for a table in the order the user is currently looking at it: the active
+	 * filter applied, then the active sort.
+	 */
+	public async getOrderedRowIndices(index: number, searchTerm: string, sort: TableSortRequest | null): Promise<{
+		table: TablePreviewData;
+		/** null when the table is paged from disk, i.e. exported in natural row order. */
+		rowIndices: number[] | null;
+	}> {
+		const table = await this.getTablePreview(index);
+		if (!isTableFullyLoaded(table)) {
+			if (searchTerm.trim() || sort) {
+				throw new Error(describeTableTooLarge(table));
+			}
+			return { table, rowIndices: null };
+		}
+		const normalizedTerm = searchTerm.trim().toLowerCase();
+		const base = normalizedTerm
+			? this.getMatchingTableRows(index, table, normalizedTerm)
+			: Array.from({ length: table.totalRows }, (_, rowIndex) => rowIndex);
+		return { table, rowIndices: this.orderTableRows(table, base, sort) };
 	}
 
 	private getHdu(index: number): HduManifest {
@@ -188,18 +239,29 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		return promise;
 	}
 
+	/**
+	 * Sorting only ever needs one column, so decode that column rather than whole rows. The
+	 * resulting order is cached because paging through a sorted table would otherwise re-sort
+	 * every row on each page turn.
+	 */
+	private orderTableRows(table: TablePreviewData, rowIndices: number[], sort: TableSortRequest | null): number[] {
+		return sortTableRowIndices(
+			(rowIndex, columnIndex) => readTableRow(table, rowIndex)[columnIndex] ?? '',
+			rowIndices,
+			sort
+		);
+	}
+
 	private getMatchingTableRows(index: number, table: TablePreviewData, term: string): number[] {
 		const cached = this.tableSearchCache.get(index);
-		let sourceIndices: number[];
-		if (cached && term.startsWith(cached.term)) {
-			sourceIndices = cached.matches;
-		} else {
-			sourceIndices = Array.from({ length: table.searchIndex.length }, (_, rowIndex) => rowIndex);
-		}
+		// Narrowing an existing search only has to scan the rows that already matched.
+		const sourceIndices = cached && term.startsWith(cached.term)
+			? cached.matches
+			: Array.from({ length: table.totalRows }, (_, rowIndex) => rowIndex);
 
 		const matches: number[] = [];
 		for (const rowIndex of sourceIndices) {
-			if (table.searchIndex[rowIndex].includes(term)) {
+			if (readTableRowText(table, rowIndex).includes(term)) {
 				matches.push(rowIndex);
 			}
 		}
@@ -216,6 +278,12 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<FitsDocument> {
 	private static readonly viewType = 'astronomy.fits';
 	private readonly webviews = new WebviewCollection();
+	/**
+	 * Panels that have gone away. Requests are answered asynchronously, so a slow read can
+	 * finish after the user closed the tab; posting to a disposed webview rejects, and an
+	 * unhandled rejection in the extension host is user-visible noise.
+	 */
+	private readonly disposedPanels = new WeakSet<vscode.WebviewPanel>();
 
 	public static register(context: vscode.ExtensionContext): vscode.Disposable {
 		return vscode.window.registerCustomEditorProvider(
@@ -248,6 +316,13 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 		webviewPanel: vscode.WebviewPanel,
 		_token: vscode.CancellationToken
 	): Promise<void> {
+		// Extensions such as .cat are claimed by this editor but are usually plain text. Hand
+		// those straight back to the built-in text editor rather than showing an empty preview.
+		if (!document.isFits) {
+			await this.reopenAsText(document, webviewPanel);
+			return;
+		}
+
 		this.webviews.add(document.uri, webviewPanel);
 
 		webviewPanel.webview.options = {
@@ -256,9 +331,58 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 		};
 		webviewPanel.webview.html = this.getHtmlForWebview(webviewPanel.webview);
 
-		webviewPanel.webview.onDidReceiveMessage(async (message: unknown) => {
+		const messageSubscription = webviewPanel.webview.onDidReceiveMessage(async (message: unknown) => {
 			await this.onMessage(document, webviewPanel, message);
 		});
+		webviewPanel.onDidDispose(() => {
+			this.disposedPanels.add(webviewPanel);
+			messageSubscription.dispose();
+		});
+	}
+
+	/**
+	 * Replace this editor with the built-in text editor.
+	 *
+	 * The explanatory page is rendered first so the tab is never blank, and the panel is only
+	 * disposed once the text editor has actually opened -- disposing first leaves nothing behind
+	 * if the command fails.
+	 */
+	private async reopenAsText(document: FitsDocument, webviewPanel: vscode.WebviewPanel): Promise<void> {
+		webviewPanel.webview.options = { enableScripts: false };
+		webviewPanel.webview.html = this.getNotFitsHtml(webviewPanel.webview, document.documentData.fileName);
+
+		try {
+			await vscode.commands.executeCommand(
+				'vscode.openWith',
+				document.uri,
+				'default',
+				{ viewColumn: webviewPanel.viewColumn ?? vscode.ViewColumn.Active }
+			);
+			webviewPanel.dispose();
+		} catch {
+			// Leave the page up: it says what happened and how to open the file.
+		}
+	}
+
+	private getNotFitsHtml(webview: vscode.Webview, fileName: string): string {
+		const styleResetUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'reset.css'));
+		const styleVSCodeUri = webview.asWebviewUri(vscode.Uri.joinPath(this.context.extensionUri, 'media', 'vscode.css'));
+		return /* html */`
+			<!DOCTYPE html>
+			<html lang="en">
+			<head>
+				<meta charset="UTF-8">
+				<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource};">
+				<link href="${styleResetUri}" rel="stylesheet" />
+				<link href="${styleVSCodeUri}" rel="stylesheet" />
+				<title>Not a FITS file</title>
+			</head>
+			<body>
+				<p><strong>${escapeHtml(fileName)}</strong> is not a FITS file, so there is nothing to preview.</p>
+				<p>Opening it in the text editor instead. If that does not happen, use
+				<em>Open With&hellip;</em> from the file's context menu and pick <em>Text Editor</em>.</p>
+			</body>
+			</html>`;
 	}
 
 	private async onMessage(document: FitsDocument, panel: vscode.WebviewPanel, message: unknown): Promise<void> {
@@ -283,6 +407,9 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 
 	private async handleRequest(document: FitsDocument, panel: vscode.WebviewPanel, message: RequestMessage): Promise<void> {
 		const requestId = message.requestId;
+		if (this.disposedPanels.has(panel)) {
+			return;
+		}
 		try {
 			let result: unknown;
 			switch (message.method) {
@@ -293,7 +420,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 				}
 				case 'getImagePreview': {
 						const hduIndex = readHduIndex(message.args);
-						const hdu = document.documentData.hdus[hduIndex];
+						const hdu = readHdu(document, hduIndex);
 						let preview;
 						try {
 							const imageRequest = readImagePreviewRequest(message.args);
@@ -311,6 +438,9 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 							defaultScaleMode: preview.defaultScaleMode,
 							defaultStretch: preview.defaultStretch,
 							wcs: preview.wcs,
+							bunit: preview.bunit,
+							bayer: preview.bayer ?? null,
+							downsample: preview.downsample ?? 1,
 							displayAxes: preview.displayAxes,
 							sliceAxes: preview.sliceAxes,
 							collapse: preview.collapse,
@@ -319,7 +449,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 				}
 				case 'getSpectrumPreview': {
 					const hduIndex = readHduIndex(message.args);
-					const hdu = document.documentData.hdus[hduIndex];
+					const hdu = readHdu(document, hduIndex);
 					const spectrum = await loadSpectrumPreview(
 						document.documentData.filePath,
 						hdu,
@@ -352,6 +482,13 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 					result = await document.getTablePage(hduIndex, page, pageSize, searchTerm, sort);
 					break;
 				}
+				case 'exportTableCsv': {
+					const hduIndex = readHduIndex(message.args);
+					const searchTerm = typeof message.args?.searchTerm === 'string' ? message.args.searchTerm : '';
+					const sort = readTableSort(message.args);
+					result = await this.exportTableCsv(document, hduIndex, searchTerm, sort);
+					break;
+				}
 				default:
 					throw new Error(`Unsupported request method: ${message.method}`);
 			}
@@ -369,10 +506,63 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 		}
 	}
 
+	/**
+	 * Write the table out as CSV, exactly as the user currently has it filtered and sorted.
+	 * The destination comes from the standard save dialog, so nothing is written anywhere the
+	 * user has not chosen.
+	 */
+	private async exportTableCsv(
+		document: FitsDocument,
+		hduIndex: number,
+		searchTerm: string,
+		sort: TableSortRequest | null
+	): Promise<{ saved: boolean; path?: string; rowCount?: number }> {
+		const { table, rowIndices } = await document.getOrderedRowIndices(hduIndex, searchTerm, sort);
+		if (!table.columns.length) {
+			throw new Error(`HDU ${hduIndex} has no table columns to export.`);
+		}
+
+		const hdu = readHdu(document, hduIndex);
+		const baseName = document.documentData.fileName.replace(/\.[^.]+$/, '');
+		const suggestedName = `${baseName}_hdu${hduIndex}${hdu.extName ? `_${sanitizeFileNamePart(hdu.extName)}` : ''}.csv`;
+		const target = await vscode.window.showSaveDialog({
+			defaultUri: vscode.Uri.joinPath(getDefaultExportDirectory(document.uri), suggestedName),
+			// eslint-disable-next-line @typescript-eslint/naming-convention -- the key is the UI label
+			filters: { 'CSV files': ['csv'] },
+			saveLabel: 'Export CSV',
+			title: `Export HDU ${hduIndex} to CSV`,
+		});
+		if (!target) {
+			return { saved: false };
+		}
+
+		if (rowIndices) {
+			const csv = buildTableCsv(table, rowIndices);
+			await vscode.workspace.fs.writeFile(target, Buffer.from(csv, 'utf8'));
+			return { saved: true, path: target.fsPath, rowCount: rowIndices.length };
+		}
+
+		// Paged table: stream it out a chunk at a time rather than building one huge string.
+		const chunkRows = 20000;
+		const parts: string[] = [`${buildCsvHeader(table)}\r\n`];
+		let written = 0;
+		for (let start = 0; start < table.totalRows; start += chunkRows) {
+			const rows = await readTableRowRange(table, start, chunkRows);
+			if (!rows.length) {
+				break;
+			}
+			parts.push(`${rows.map(buildCsvRow).join('\r\n')}\r\n`);
+			written += rows.length;
+		}
+		await vscode.workspace.fs.writeFile(target, Buffer.from(parts.join(''), 'utf8'));
+		return { saved: true, path: target.fsPath, rowCount: written };
+	}
+
 	private getHtmlForWebview(webview: vscode.Webview): string {
 		const nonce = getNonce();
 		const extensionUri = this.context.extensionUri;
 
+		const controlsScriptUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'controls.js'));
 		const fitsScriptUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'fitsFile.js'));
 		const imagePreviewScriptUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'simpleFitsImagePreview.js'));
 		const styleResetUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'reset.css'));
@@ -386,7 +576,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 				<meta charset="UTF-8">
 				<meta
 					http-equiv="Content-Security-Policy"
-					content="default-src 'none'; img-src ${webview.cspSource} blob: data:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}' ${webview.cspSource} blob: 'unsafe-eval' 'wasm-unsafe-eval'; connect-src ${webview.cspSource} blob: data:; worker-src ${webview.cspSource} blob:; child-src ${webview.cspSource} blob:; font-src ${webview.cspSource} data:;"
+					content="default-src 'none'; img-src ${webview.cspSource} blob: data:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; font-src ${webview.cspSource} data:;"
 				>
 				<meta name="viewport" content="width=device-width, initial-scale=1.0">
 
@@ -421,8 +611,9 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 							</div>
 						</div>
 
-							<footer>MyFilter @ AstroMy Project | Designed by&nbsp;<a href="https://lmytime.com">Mingyu Li</a></footer>
+							<footer>MyFits @ AstroMy Project | Designed by&nbsp;<a href="https://lmytime.com">Mingyu Li</a></footer>
 						</div>
+				<script nonce="${nonce}" src="${controlsScriptUri}"></script>
 				<script nonce="${nonce}" src="${imagePreviewScriptUri}"></script>
 				<script nonce="${nonce}" src="${fitsScriptUri}"></script>
 			</body>
@@ -430,7 +621,12 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 	}
 
 	private postMessage<T>(panel: vscode.WebviewPanel, type: string, body: T): void {
-		panel.webview.postMessage({ type, body });
+		if (this.disposedPanels.has(panel)) {
+			return;
+		}
+		// The panel can also be disposed between the check and the post, so swallow the
+		// resulting rejection rather than letting it surface as an extension-host error.
+		void Promise.resolve(panel.webview.postMessage({ type, body })).then(undefined, () => undefined);
 	}
 }
 
@@ -444,6 +640,14 @@ class WebviewCollection {
 			this.webviews.delete(entry);
 		});
 	}
+}
+
+function readHdu(document: FitsDocument, hduIndex: number): HduManifest {
+	const hdu = document.documentData.hdus[hduIndex];
+	if (!hdu) {
+		throw new Error(`Unable to locate HDU ${hduIndex}.`);
+	}
+	return hdu;
 }
 
 function readHduIndex(args: Record<string, any> | undefined): number {
@@ -577,6 +781,32 @@ function readTableSort(args: Record<string, any> | undefined): TableSortRequest 
 		columnIndex: sort.columnIndex,
 		direction: sort.direction,
 	};
+}
+
+function escapeHtml(value: string): string {
+	return value
+		.replace(/&/g, '&amp;')
+		.replace(/</g, '&lt;')
+		.replace(/>/g, '&gt;')
+		.replace(/"/g, '&quot;');
+}
+
+function emptyManifest(filePath: string): FitsManifest {
+	return {
+		filePath,
+		fileName: filePath.replace(/^.*[\\/]/, ''),
+		fileSize: 0,
+		hduCount: 0,
+		hdus: [],
+	};
+}
+
+function getDefaultExportDirectory(uri: vscode.Uri): vscode.Uri {
+	return vscode.Uri.joinPath(uri, '..');
+}
+
+function sanitizeFileNamePart(value: string): string {
+	return value.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40);
 }
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {

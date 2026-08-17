@@ -1,14 +1,22 @@
-.vscode/**
-.vscode-test/**
-out/**
-node_modules/**
-src/**
-.gitignore
-.yarnrc
-webpack.config.js
-vsc-extension-quickstart.md
-**/tsconfig.json
-**/.eslintrc.json
+# Allowlist. A denylist let .npm-cache/ and .history/ into the published 0.4.0 and 0.5.0
+# packages (38 MB of the 39.5 MB payload), so anything new is excluded until it is listed here.
+**
+
+!package.json
+!README.md
+!CHANGELOG.md
+!LICENSE
+
+!dist/extension.js
+
+!media/logo.png
+!media/reset.css
+!media/vscode.css
+!media/fitsFile.css
+!media/controls.js
+!media/fitsFile.js
+!media/simpleFitsImagePreview.js
+
+# Never ship these, even if a rule above would otherwise match them.
 **/*.map
-**/*.ts
-exampleFiles/**
+**/.DS_Store
