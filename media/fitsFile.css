@@ -256,6 +256,16 @@ footer a {
     align-self: flex-start;
 }
 
+.table-notice {
+    padding: 6px 8px;
+    margin-bottom: 4px;
+    border-radius: 4px;
+    color: var(--vscode-inputValidation-warningForeground, var(--vscode-descriptionForeground));
+    background-color: var(--vscode-inputValidation-warningBackground, var(--vscode-editorWidget-background));
+    border: 1px solid var(--vscode-inputValidation-warningBorder, var(--vscode-editorWidget-border));
+    font-size: 12px;
+}
+
 .table-export-button {
     white-space: nowrap;
 }

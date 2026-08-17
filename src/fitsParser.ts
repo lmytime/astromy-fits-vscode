@@ -88,6 +88,8 @@ export interface ImagePreviewData {
 	bunit?: string;
 	/** Set when the HDU is a Bayer-mosaiced colour frame and the view can be demosaiced. */
 	bayer?: BayerInfo | null;
+	/** >1 when the slice was decimated to fit the preview budget: every Nth pixel was taken. */
+	downsample?: number;
 	displayAxes?: { x: number; y: number };
 	sliceAxes?: ImageSliceAxis[];
 	collapse?: ImageCollapseSummary | null;
@@ -176,19 +178,31 @@ export interface TableColumn {
 }
 
 /**
- * A loaded table, kept as the raw bytes it occupies on disk. Rows are decoded on demand: turning
- * every cell into a string up front cost 5-13x the file size in heap on the catalogues in
- * exampleFiles/, which does not scale to the large ones.
+ * A loaded table. Rows are decoded on demand -- turning every cell into a string up front cost
+ * 5-13x the file size in heap on the catalogues in exampleFiles/ -- and for tables past
+ * MAX_TABLE_BYTES the bytes are not held at all: pages are read from disk as the user turns
+ * them, so a table of any size can still be browsed.
  */
 export interface TablePreviewData {
 	columns: TableColumn[];
 	totalRows: number;
 	rowLength: number;
 	isAsciiTable: boolean;
-	bytes: Buffer;
+	/** Present only when the whole table fits the in-memory budget. */
+	bytes?: Buffer;
+	/** Where to read rows from when `bytes` is absent. */
+	source?: TableRowSource;
 }
 
-/** Largest table this previewer will load into memory. */
+export interface TableRowSource {
+	filePath: string;
+	dataOffset: number;
+}
+
+/**
+ * Above this, the table is paged from disk rather than held in memory. Whole-table operations
+ * (free-text filter, sort) need every row and are refused past this size.
+ */
 export const MAX_TABLE_BYTES = 512 * 1024 * 1024;
 
 export type TableSortDirection = 'asc' | 'desc';
@@ -207,8 +221,11 @@ interface HeaderBlock {
 interface NormalizedImageSliceRequest {
 	xAxis: number;
 	yAxis: number;
+	/** Output dimensions, after any decimation. */
 	width: number;
 	height: number;
+	/** Take every Nth pixel along both display axes; 1 means the full-resolution slice. */
+	downsample: number;
 	dimensions: number[];
 	slices: Map<number, number>;
 	sliceAxes: ImageSliceAxis[];
@@ -379,14 +396,19 @@ export async function loadTablePreview(filePath: string, hdu: HduManifest): Prom
 		// Only the fixed-length rows are needed; PCOUNT covers the variable-length heap, which
 		// this previewer does not display.
 		const rowBytesTotal = rowLength * rowCount;
+		const columns = buildTableColumns(header, hdu.isAsciiTable);
+
 		if (rowBytesTotal > MAX_TABLE_BYTES) {
-			throw new Error(
-				`This table is too large for the built-in preview (${rowCount.toLocaleString()} rows, `
-				+ `${humanByteSize(rowBytesTotal)}). The limit is ${humanByteSize(MAX_TABLE_BYTES)}.`
-			);
+			// Too big to hold, but still perfectly browsable a page at a time.
+			return {
+				columns,
+				totalRows: rowCount,
+				rowLength,
+				isAsciiTable: hdu.isAsciiTable,
+				source: { filePath, dataOffset: hdu.dataOffset },
+			};
 		}
 
-		const columns = buildTableColumns(header, hdu.isAsciiTable);
 		const tableBytes = await readBytes(fileHandle, hdu.dataOffset, rowBytesTotal);
 		if (tableBytes.byteLength < rowBytesTotal) {
 			throw new Error(`Unexpected end of file while reading HDU ${hdu.index} table data.`);
@@ -404,9 +426,20 @@ export async function loadTablePreview(filePath: string, hdu: HduManifest): Prom
 	}
 }
 
-/** Decode a single row into its display strings. */
+/** True when the table is held in memory and so can be filtered and sorted as a whole. */
+export function isTableFullyLoaded(table: TablePreviewData): boolean {
+	return Boolean(table.bytes);
+}
+
+export function describeTableTooLarge(table: TablePreviewData): string {
+	return `This table is too large to search or sort in the preview `
+		+ `(${table.totalRows.toLocaleString()} rows, ${humanByteSize(table.totalRows * table.rowLength)}; `
+		+ `the limit is ${humanByteSize(MAX_TABLE_BYTES)}). You can still page through it and export it.`;
+}
+
+/** Decode a single row into its display strings. Requires an in-memory table. */
 export function readTableRow(table: TablePreviewData, rowIndex: number): string[] {
-	if (rowIndex < 0 || rowIndex >= table.totalRows || !table.rowLength) {
+	if (!table.bytes || rowIndex < 0 || rowIndex >= table.totalRows || !table.rowLength) {
 		return [];
 	}
 	const start = rowIndex * table.rowLength;
@@ -415,6 +448,54 @@ export function readTableRow(table: TablePreviewData, rowIndex: number): string[
 		table.columns,
 		table.isAsciiTable
 	);
+}
+
+/**
+ * Read a contiguous run of rows, from memory when the table is loaded and straight from the file
+ * otherwise. One sequential read per page, so page size rather than table size sets the cost.
+ */
+export async function readTableRowRange(
+	table: TablePreviewData,
+	start: number,
+	count: number
+): Promise<string[][]> {
+	const first = Math.max(0, Math.min(start, table.totalRows));
+	const last = Math.max(first, Math.min(first + count, table.totalRows));
+	if (last === first || !table.rowLength) {
+		return [];
+	}
+
+	if (table.bytes) {
+		const rows: string[][] = [];
+		for (let rowIndex = first; rowIndex < last; rowIndex += 1) {
+			rows.push(readTableRow(table, rowIndex));
+		}
+		return rows;
+	}
+	if (!table.source) {
+		return [];
+	}
+
+	const fileHandle = await open(table.source.filePath, 'r');
+	try {
+		const byteLength = (last - first) * table.rowLength;
+		const bytes = await readBytes(fileHandle, table.source.dataOffset + first * table.rowLength, byteLength);
+		const rows: string[][] = [];
+		for (let rowIndex = 0; rowIndex + first < last; rowIndex += 1) {
+			const offset = rowIndex * table.rowLength;
+			if (offset + table.rowLength > bytes.byteLength) {
+				break;
+			}
+			rows.push(parseTableRow(
+				bytes.subarray(offset, offset + table.rowLength),
+				table.columns,
+				table.isAsciiTable
+			));
+		}
+		return rows;
+	} finally {
+		await fileHandle.close();
+	}
 }
 
 /** Lowercased text of a row, used for the free-text row filter. */
@@ -468,6 +549,16 @@ export function escapeCsvField(value: string): string {
  * them; multi-element cells keep their `[a, b, c]` form and get quoted, so the row stays one
  * CSV field rather than silently widening the table.
  */
+export function buildCsvHeader(table: TablePreviewData): string {
+	return table.columns
+		.map(column => escapeCsvField(column.unit ? `${column.name} [${column.unit}]` : column.name))
+		.join(',');
+}
+
+export function buildCsvRow(cells: string[]): string {
+	return cells.map(escapeCsvField).join(',');
+}
+
 export function buildTableCsv(table: TablePreviewData, rowIndices: number[]): string {
 	const lines: string[] = [
 		table.columns
@@ -525,10 +616,16 @@ function parseSortableNumber(value: string): number | undefined {
 	return Number.isFinite(parsed) ? parsed : undefined;
 }
 
+export interface ImagePreviewOptions {
+	/** Pixel budget for one slice; anything larger is decimated to fit. Exposed for tests. */
+	maxPreviewPixels?: number;
+}
+
 export async function loadImageSlicePreview(
 	filePath: string,
 	hdu: HduManifest,
-	request: ImagePreviewRequest = {}
+	request: ImagePreviewRequest = {},
+	options: ImagePreviewOptions = {}
 ): Promise<ImagePreviewData> {
 	if (hdu.kind !== 'image') {
 		throw new Error(`HDU ${hdu.index} does not contain image data.`);
@@ -545,7 +642,7 @@ export async function loadImageSlicePreview(
 			throw new Error(`Unable to read header for HDU ${hdu.index}.`);
 		}
 
-		const sliceRequest = normalizeImagePreviewRequest(hdu, headerBlock.header, request);
+		const sliceRequest = normalizeImagePreviewRequest(hdu, headerBlock.header, request, options);
 		const pixels = await readImageSlicePixels(fileHandle, hdu, headerBlock.header, sliceRequest);
 		return {
 			width: sliceRequest.width,
@@ -554,7 +651,11 @@ export async function loadImageSlicePreview(
 			scaleModes: computeScaleModes(pixels, sliceRequest.width),
 			defaultScaleMode: 'zscale',
 			defaultStretch: 'linear',
-			wcs: extractCelestialWcsForAxes(headerBlock.header, sliceRequest.xAxis, sliceRequest.yAxis),
+			wcs: scaleWcsForDownsample(
+				extractCelestialWcsForAxes(headerBlock.header, sliceRequest.xAxis, sliceRequest.yAxis),
+				sliceRequest.downsample
+			),
+			downsample: sliceRequest.downsample,
 			bunit: cleanHeaderString(headerBlock.header.BUNIT),
 			// The mosaic only lines up when the two detector axes are the ones on screen, in
 			// their natural order; a transposed or collapsed view is no longer a Bayer grid.
@@ -803,7 +904,8 @@ function buildSpectrumSampleRows(
 function normalizeImagePreviewRequest(
 	hdu: HduManifest,
 	header: Record<string, any>,
-	request: ImagePreviewRequest
+	request: ImagePreviewRequest,
+	options: ImagePreviewOptions = {}
 ): NormalizedImageSliceRequest {
 	const dimensions = hdu.dimensions.map(size => Math.max(0, size));
 	const dimensionCount = dimensions.length;
@@ -828,14 +930,18 @@ function normalizeImagePreviewRequest(
 		throw new Error('Display axes must use non-singleton dimensions.');
 	}
 
-	const width = dimensions[xAxis];
-	const height = dimensions[yAxis];
-	if (width <= 0 || height <= 0) {
-		throw new Error(`Selected display axes have invalid dimensions (${width}x${height}).`);
+	const sourceWidth = dimensions[xAxis];
+	const sourceHeight = dimensions[yAxis];
+	if (sourceWidth <= 0 || sourceHeight <= 0) {
+		throw new Error(`Selected display axes have invalid dimensions (${sourceWidth}x${sourceHeight}).`);
 	}
-	if (width * height > MAX_PREVIEW_PIXELS) {
-		throw new Error(`Selected slice is too large for preview (${width}x${height}).`);
-	}
+
+	// Rather than refuse anything past the budget, take every Nth pixel. A 19372x19372 mosaic is
+	// still worth looking at; a message saying it is too large is not.
+	const budget = Math.max(1, options.maxPreviewPixels ?? MAX_PREVIEW_PIXELS);
+	const downsample = chooseDownsampleFactor(sourceWidth, sourceHeight, budget);
+	const width = Math.ceil(sourceWidth / downsample);
+	const height = Math.ceil(sourceHeight / downsample);
 
 	const collapse = normalizeCollapseRequest(request.collapse, dimensions, xAxis, yAxis);
 	if (collapse && width * height * (collapse.end - collapse.start + 1) > MAX_COLLAPSE_VALUES) {
@@ -865,11 +971,25 @@ function normalizeImagePreviewRequest(
 		yAxis,
 		width,
 		height,
+		downsample,
 		dimensions,
 		slices,
 		sliceAxes,
 		collapse,
 	};
+}
+
+/** Smallest integer stride that brings the slice within `budget` pixels. */
+export function chooseDownsampleFactor(width: number, height: number, budget: number): number {
+	const total = width * height;
+	if (total <= budget) {
+		return 1;
+	}
+	let factor = Math.ceil(Math.sqrt(total / budget));
+	while (Math.ceil(width / factor) * Math.ceil(height / factor) > budget) {
+		factor += 1;
+	}
+	return factor;
 }
 
 async function readImageSlicePixels(
@@ -899,25 +1019,34 @@ async function readImageSlicePixels(
 	}
 
 	if (request.xAxis === 0) {
-		const rowByteLength = request.width * bytesPerPixel;
+		const sourceWidth = request.dimensions[request.xAxis];
+		const rowByteLength = sourceWidth * bytesPerPixel;
 		for (let y = 0; y < request.height; y += 1) {
 			const coords = buildBaseCoordinates(request);
 			coords[request.xAxis] = 0;
-			coords[request.yAxis] = y;
+			coords[request.yAxis] = y * request.downsample;
 			const rowStart = hdu.dataOffset + computeLinearPixelOffset(coords, request.dimensions) * bytesPerPixel;
 			const rowBytes = await readBytes(fileHandle, rowStart, rowByteLength);
 			if (rowBytes.byteLength < rowByteLength) {
 				throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
 			}
-			pixels.set(decodeImagePixels(rowBytes, hdu.bitpix!, header, request.width), y * request.width);
+			const rowPixels = decodeImagePixels(rowBytes, hdu.bitpix!, header, sourceWidth);
+			if (request.downsample === 1) {
+				pixels.set(rowPixels, y * request.width);
+				continue;
+			}
+			// Decimating after the read keeps this one sequential read per sampled row.
+			for (let x = 0; x < request.width; x += 1) {
+				pixels[y * request.width + x] = rowPixels[x * request.downsample];
+			}
 		}
 		return pixels;
 	}
 
 	const coords = buildBaseCoordinates(request);
 	await forEachSlicePixel(request, async (x, y) => {
-		coords[request.xAxis] = x;
-		coords[request.yAxis] = y;
+		coords[request.xAxis] = x * request.downsample;
+		coords[request.yAxis] = y * request.downsample;
 		pixels[y * request.width + x] = await readPixel(reader, hdu, header, request.dimensions, coords, bytesPerPixel);
 	});
 	return pixels;
@@ -943,8 +1072,8 @@ async function readCompressedSlicePixels(
 		for (let index = request.collapse.start; index <= request.collapse.end; index += 1) {
 			coords[request.collapse.axis] = index;
 			await forEachSlicePixel(request, async (x, y) => {
-				coords[request.xAxis] = x;
-				coords[request.yAxis] = y;
+				coords[request.xAxis] = x * request.downsample;
+				coords[request.yAxis] = y * request.downsample;
 				const value = await readCompressedPixel(reader, layout, coords);
 				if (Number.isFinite(value)) {
 					const pixelIndex = y * request.width + x;
@@ -964,15 +1093,16 @@ async function readCompressedSlicePixels(
 	}
 
 	// Fast path for the natural orientation: copy each tile's rows straight into the output
-	// instead of doing a tile lookup per pixel.
-	if (request.xAxis === 0 && request.yAxis === 1) {
+	// instead of doing a tile lookup per pixel. Decimated views fall through to the general
+	// path, which still benefits from the tile cache.
+	if (request.xAxis === 0 && request.yAxis === 1 && request.downsample === 1) {
 		await copyCompressedTilesIntoSlice(reader, layout, request, coords, pixels);
 		return pixels;
 	}
 
 	await forEachSlicePixel(request, async (x, y) => {
-		coords[request.xAxis] = x;
-		coords[request.yAxis] = y;
+		coords[request.xAxis] = x * request.downsample;
+		coords[request.yAxis] = y * request.downsample;
 		pixels[y * request.width + x] = await readCompressedPixel(reader, layout, coords);
 	});
 	return pixels;
@@ -1126,22 +1256,23 @@ async function readCollapsedRows(
 	const pixelCount = request.width * request.height;
 	const totals = new Float64Array(pixelCount);
 	const counts = new Uint32Array(pixelCount);
-	const rowByteLength = request.width * bytesPerPixel;
+	const sourceWidth = request.dimensions[request.xAxis];
+	const rowByteLength = sourceWidth * bytesPerPixel;
 
 	for (let collapseIndex = collapse.start; collapseIndex <= collapse.end; collapseIndex += 1) {
 		for (let y = 0; y < request.height; y += 1) {
 			const coords = buildBaseCoordinates(request);
 			coords[request.xAxis] = 0;
-			coords[request.yAxis] = y;
+			coords[request.yAxis] = y * request.downsample;
 			coords[collapse.axis] = collapseIndex;
 			const rowStart = hdu.dataOffset + computeLinearPixelOffset(coords, request.dimensions) * bytesPerPixel;
 			const rowBytes = await readBytes(fileHandle, rowStart, rowByteLength);
 			if (rowBytes.byteLength < rowByteLength) {
 				throw new Error(`Unexpected end of file while reading HDU ${hdu.index} image data.`);
 			}
-			const rowPixels = decodeImagePixels(rowBytes, hdu.bitpix!, header, request.width);
+			const rowPixels = decodeImagePixels(rowBytes, hdu.bitpix!, header, sourceWidth);
 			for (let x = 0; x < request.width; x += 1) {
-				const value = rowPixels[x];
+				const value = rowPixels[x * request.downsample];
 				if (Number.isFinite(value)) {
 					const pixelIndex = y * request.width + x;
 					totals[pixelIndex] += value;
@@ -1173,8 +1304,8 @@ async function readCollapsedPixel(
 ): Promise<number> {
 	const collapse = request.collapse!;
 	const coords = buildBaseCoordinates(request);
-	coords[request.xAxis] = x;
-	coords[request.yAxis] = y;
+	coords[request.xAxis] = x * request.downsample;
+	coords[request.yAxis] = y * request.downsample;
 
 	if (collapse.method === 'sum' || collapse.method === 'mean') {
 		let total = 0;
@@ -2077,6 +2208,10 @@ function formatFloat(value: number): string {
 	if (!Number.isFinite(value)) {
 		return String(value);
 	}
+	// Exactly zero is not small, it is zero; the magnitude test would otherwise print "0.0000e+0".
+	if (value === 0) {
+		return '0';
+	}
 	return Math.abs(value) >= 1000 || Math.abs(value) < 0.001
 		? value.toExponential(4)
 		: value.toFixed(6).replace(/\.?0+$/, '');
@@ -2319,6 +2454,24 @@ function normalizeLimits(limits: [number, number]): [number, number] {
 	}
 	const span = Math.abs(rawLow) || 1;
 	return [rawLow - span * 0.5, rawHigh + span * 0.5];
+}
+
+/**
+ * Re-express the WCS on a decimated grid. Output pixel i (1-based) samples source pixel
+ * (i - 1) * N + 1, so the reference pixel moves and the scale grows by N.
+ */
+export function scaleWcsForDownsample(wcs: LinearCelestialWcs | null, downsample: number): LinearCelestialWcs | null {
+	if (!wcs || downsample <= 1) {
+		return wcs;
+	}
+	return {
+		...wcs,
+		crpix: [(wcs.crpix[0] - 1) / downsample + 1, (wcs.crpix[1] - 1) / downsample + 1],
+		cd: [
+			[wcs.cd[0][0] * downsample, wcs.cd[0][1] * downsample],
+			[wcs.cd[1][0] * downsample, wcs.cd[1][1] * downsample],
+		],
+	};
 }
 
 function extractCelestialWcs(header: Record<string, any>): LinearCelestialWcs | null {

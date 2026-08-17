@@ -659,13 +659,29 @@
 
             const totalForPaging = state.filterTerm ? (state.totalMatchedRows || meta.totalRows) : meta.totalRows;
             const page = Math.max(0, Math.min(state.page, Math.max(0, Math.ceil(Math.max(1, totalForPaging) / state.pageSize) - 1)));
-            const pageResult = await this.rpc.request('getTablePage', {
-                hduIndex: hdu.index,
-                page,
-                pageSize: state.pageSize,
-                searchTerm: state.filterTerm,
-                sort: state.sort,
-            });
+            let pageResult;
+            try {
+                pageResult = await this.rpc.request('getTablePage', {
+                    hduIndex: hdu.index,
+                    page,
+                    pageSize: state.pageSize,
+                    searchTerm: state.filterTerm,
+                    sort: state.sort,
+                });
+            } catch (error) {
+                // Filtering and sorting need the whole table, which very large ones are not held
+                // in. Drop back to plain paging and say why, rather than losing the table.
+                if (!state.filterTerm && !state.sort) {
+                    throw error;
+                }
+                state.tableNotice = error instanceof Error ? error.message : String(error);
+                state.filterTerm = '';
+                state.searchInputValue = '';
+                state.sort = null;
+                state.page = 0;
+                await this._renderTable(hdu, expectedIndex);
+                return;
+            }
             if (this.selectedIndex !== expectedIndex || state.requestToken !== requestToken) {
                 return;
             }
@@ -751,6 +767,14 @@
             });
             nextButton.disabled = state.page >= pageCount - 1;
 
+            const notice = document.createElement('div');
+            notice.className = 'table-notice';
+            if (state.tableNotice) {
+                notice.textContent = state.tableNotice;
+            } else {
+                notice.classList.add('hidden');
+            }
+
             const summary = document.createElement('div');
             summary.className = 'table-summary';
             const visibleStart = pageRows.length ? state.page * state.pageSize + 1 : 0;
@@ -790,6 +814,7 @@
 
             controls.append(filterInput, summary, prevButton, nextButton, pageSizeSelect, exportButton);
             wrapper.appendChild(controls);
+            wrapper.appendChild(notice);
 
             const scrollArea = document.createElement('div');
             scrollArea.className = 'table-scroll';
@@ -1687,6 +1712,7 @@
                     searchInputValue: '',
                     searchDebounceHandle: 0,
                     sort: null,
+                    tableNotice: '',
                     requestToken: 0,
                     rows: [],
                     totalRows: 0,
@@ -1788,6 +1814,8 @@
                         defaultScaleMode: result.defaultScaleMode,
                         defaultStretch: result.defaultStretch,
                         wcs: result.wcs,
+                        bayer: result.bayer || null,
+                        downsample: result.downsample || 1,
                         displayAxes: result.displayAxes,
                         sliceAxes: result.sliceAxes || [],
                         collapse: result.collapse || null,

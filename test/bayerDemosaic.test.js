@@ -21,6 +21,54 @@ function run() {
   testMonoModeIgnoresTheMosaic(viewer);
   testChannelBalanceNeutralisesACast(viewer);
   testControlsAppearOnlyForBayerFrames(viewer);
+  testBayerFramesDefaultToMinMax(viewer);
+}
+
+// zscale is built for measuring faint structure against sky; on a demosaiced colour frame it
+// clips the highlights. Colour frames start at Min/Max instead, and mono frames are unaffected.
+function testBayerFramesDefaultToMinMax(viewer) {
+  const setUp = (bayer) => {
+    const instance = Object.create(viewer.window.SimpleFitsImagePreview.prototype);
+    const node = () => {
+      const element = { classes: new Set(), value: '' };
+      element.classList = {
+        add: (name) => element.classes.add(name),
+        remove: (name) => element.classes.delete(name),
+        toggle: (name, force) => (force ? element.classes.add(name) : element.classes.delete(name)),
+        contains: (name) => element.classes.has(name),
+      };
+      return element;
+    };
+    instance.scaleSelect = node();
+    instance.stretchSelect = node();
+    instance.colorSelect = node();
+    instance.invertButton = node();
+    instance.bayerSelect = node();
+    instance.loadingOverlay = node();
+    instance.toolbar = node();
+    instance.offscreenCanvas = { width: 0, height: 0 };
+    instance.offscreenContext = { putImageData() {} };
+    instance._rebuildRaster = () => {};
+    instance._render = () => {};
+    instance.fitToView = () => {};
+    instance._renderStatus = () => {};
+    instance.imageState = null;
+    instance.bayerMode = 'color';
+
+    instance.setImage({
+      width: 4,
+      height: 4,
+      pixels: new Float32Array(16),
+      scaleModes: { zscale: [0, 1], minmax: [0, 400] },
+      defaultScaleMode: 'zscale',
+      defaultStretch: 'linear',
+      bayer,
+    });
+    return instance;
+  };
+
+  assert.strictEqual(setUp({ pattern: 'RGGB', xOffset: 0, yOffset: 0 }).scaleMode, 'minmax');
+  assert.strictEqual(setUp(null).scaleMode, 'zscale', 'a mono frame keeps the usual default');
 }
 
 // A 4x4 frame whose red, green and blue sites each hold a distinct constant. Every channel is

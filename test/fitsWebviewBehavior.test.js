@@ -28,6 +28,31 @@ async function run() {
   await testCollapseToggleIsKeyboardOperable();
   await testCubeExposesDisplayAxisSelection();
   await testTwoDimensionalImageHasNoAxisControls();
+  await testSearchOnAPagedTableFallsBackInsteadOfBreaking();
+}
+
+// Very large tables are paged from disk and cannot be filtered or sorted. Attempting it must
+// drop back to plain paging with an explanation, not lose the table.
+async function testSearchOnAPagedTableFallsBackInsteadOfBreaking() {
+  const harness = createHarness({ failWhen: (request) => (
+    request.method === 'getTablePage' && Boolean(request.args.searchTerm || request.args.sort)
+  ), failMessage: 'This table is too large to search or sort in the preview.' });
+  await harness.init({ hdus: [tableHdu(0)] });
+
+  const sortButton = harness.nodes.tablePane.querySelectorAll('button')
+    .find((button) => button.classList.contains('table-sort-button'));
+  assert(sortButton, 'expected a sortable header');
+  sortButton.listeners.click({ currentTarget: sortButton });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  const notice = harness.nodes.tablePane.querySelectorAll('div')
+    .find((node) => node.classList.contains('table-notice') && !node.classList.contains('hidden'));
+  assert(notice, 'the fallback should be explained');
+  assert.match(notice.textContent, /too large to search or sort/);
+
+  // The table itself is still on screen.
+  assert(!harness.nodes.tablePane.classList.contains('hidden'));
+  assert(harness.nodes.tablePane.querySelectorAll('td').length > 0, 'rows should still be rendered');
 }
 
 // Choosing which axes are on screen -- a position-velocity cut, say -- was unreachable: the
@@ -486,6 +511,7 @@ function createHarness(options = {}) {
   // Methods listed here answer with an error, or never answer at all.
   const failMethods = new Set(options.failMethods || []);
   const stallMethods = new Set(options.stallMethods || []);
+  const failWhen = typeof options.failWhen === 'function' ? options.failWhen : () => false;
   const nodes = {
     title: new TestElement('div', 'title'),
     leftContainer: new TestElement('div', 'left-container'),
@@ -549,9 +575,12 @@ function createHarness(options = {}) {
         return;
       }
       setTimeout(() => {
-        if (failMethods.has(message.method)) {
+        if (failMethods.has(message.method) || failWhen(message)) {
+          const error = failMethods.has(message.method)
+            ? `${message.method} failed`
+            : (options.failMessage || `${message.method} failed`);
           dispatchWindowMessage(listeners, {
-            data: { type: 'response', body: { requestId: message.requestId, error: `${message.method} failed` } },
+            data: { type: 'response', body: { requestId: message.requestId, error } },
           });
           return;
         }

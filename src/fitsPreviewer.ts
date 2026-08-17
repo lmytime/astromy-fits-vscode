@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { Disposable, disposeAll } from './dispose';
 import { getNonce } from './util';
-import { buildTableCsv, loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, readTableRow, readTableRowText, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
+import { buildCsvHeader, buildCsvRow, buildTableCsv, describeTableTooLarge, isTableFullyLoaded, readTableRowRange, loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, readTableRow, readTableRowText, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
 
 const DEFAULT_TABLE_PAGE_SIZE = 50;
 const TABLE_PAGE_SIZES = [50, 100, 200, 500];
@@ -125,6 +125,21 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		const start = Math.max(0, page * pageSize);
 		const end = start + pageSize;
 
+		// A table too large to hold cannot be filtered or sorted, but paging it straight from
+		// disk costs one read per page regardless of how big it is.
+		if (!isTableFullyLoaded(table)) {
+			if (normalizedTerm || sort) {
+				throw new Error(describeTableTooLarge(table));
+			}
+			return {
+				rows: await readTableRowRange(table, start, pageSize),
+				page,
+				pageSize,
+				totalRows: table.totalRows,
+				totalMatchedRows: table.totalRows,
+			};
+		}
+
 		if (!normalizedTerm) {
 			this.tableSearchCache.delete(index);
 			const rowIndices = this.orderTableRows(
@@ -160,9 +175,16 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 	 */
 	public async getOrderedRowIndices(index: number, searchTerm: string, sort: TableSortRequest | null): Promise<{
 		table: TablePreviewData;
-		rowIndices: number[];
+		/** null when the table is paged from disk, i.e. exported in natural row order. */
+		rowIndices: number[] | null;
 	}> {
 		const table = await this.getTablePreview(index);
+		if (!isTableFullyLoaded(table)) {
+			if (searchTerm.trim() || sort) {
+				throw new Error(describeTableTooLarge(table));
+			}
+			return { table, rowIndices: null };
+		}
 		const normalizedTerm = searchTerm.trim().toLowerCase();
 		const base = normalizedTerm
 			? this.getMatchingTableRows(index, table, normalizedTerm)
@@ -353,6 +375,7 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 							wcs: preview.wcs,
 							bunit: preview.bunit,
 							bayer: preview.bayer ?? null,
+							downsample: preview.downsample ?? 1,
 							displayAxes: preview.displayAxes,
 							sliceAxes: preview.sliceAxes,
 							collapse: preview.collapse,
@@ -448,9 +471,26 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 			return { saved: false };
 		}
 
-		const csv = buildTableCsv(table, rowIndices);
-		await vscode.workspace.fs.writeFile(target, Buffer.from(csv, 'utf8'));
-		return { saved: true, path: target.fsPath, rowCount: rowIndices.length };
+		if (rowIndices) {
+			const csv = buildTableCsv(table, rowIndices);
+			await vscode.workspace.fs.writeFile(target, Buffer.from(csv, 'utf8'));
+			return { saved: true, path: target.fsPath, rowCount: rowIndices.length };
+		}
+
+		// Paged table: stream it out a chunk at a time rather than building one huge string.
+		const chunkRows = 20000;
+		const parts: string[] = [`${buildCsvHeader(table)}\r\n`];
+		let written = 0;
+		for (let start = 0; start < table.totalRows; start += chunkRows) {
+			const rows = await readTableRowRange(table, start, chunkRows);
+			if (!rows.length) {
+				break;
+			}
+			parts.push(`${rows.map(buildCsvRow).join('\r\n')}\r\n`);
+			written += rows.length;
+		}
+		await vscode.workspace.fs.writeFile(target, Buffer.from(parts.join(''), 'utf8'));
+		return { saved: true, path: target.fsPath, rowCount: written };
 	}
 
 	private getHtmlForWebview(webview: vscode.Webview): string {

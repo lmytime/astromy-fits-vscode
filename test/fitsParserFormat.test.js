@@ -26,9 +26,12 @@ async function run() {
   await testUnsignedAndScaledColumnsUseTzeroTscal();
   await testZeroLengthAxisMeansNoData();
   await testCsvExportQuotesWhatItMust();
-  await testOversizedTableIsRefusedWithAClearMessage();
+  await testOversizedTableIsPagedFromDisk();
+  await testPagedReadMatchesInMemoryRead();
   await testZScaleTracksTheSkyNotTheBrightTail();
   await testScaleSampleCoversTheWholeFrame();
+  await testOversizedImageIsDecimatedRatherThanRefused();
+  testDownsampleFactorAndWcsRescale();
 }
 
 // The point of zscale is that it fits the sky and rejects the bright tail, so a frame that is
@@ -131,31 +134,146 @@ async function testCsvExportQuotesWhatItMust() {
   );
 }
 
-// A table larger than the preview budget must fail with something a user can act on rather than
-// exhausting the extension host.
-async function testOversizedTableIsRefusedWithAClearMessage() {
+// A table past the in-memory budget is still browsable: pages come straight off disk. Only the
+// whole-table operations -- free-text filter and sort -- need every row, and those are refused
+// with a message that says what still works.
+async function testOversizedTableIsPagedFromDisk() {
   assert.strictEqual(typeof parser.MAX_TABLE_BYTES, 'number');
   const rowLength = 8;
-  const rowCount = Math.ceil(parser.MAX_TABLE_BYTES / rowLength) + 1;
+  const declaredRows = Math.ceil(parser.MAX_TABLE_BYTES / rowLength) + 1;
+  const realRows = 5;
 
   await withWorkspace(async (workspace) => {
     const filePath = path.join(workspace, 'huge.fits');
-    // Declare an enormous table without writing one: the guard must trip before any read.
+    // Declare an enormous table but write only its first few rows: nothing should try to read
+    // past what is asked for.
     const primary = buildHeader([['SIMPLE', 'T'], ['BITPIX', '8'], ['NAXIS', '0'], ['EXTEND', 'T']]);
     const tableHeader = buildHeader([
       ['XTENSION', "'BINTABLE'"], ['BITPIX', '8'], ['NAXIS', '2'],
-      ['NAXIS1', String(rowLength)], ['NAXIS2', String(rowCount)],
+      ['NAXIS1', String(rowLength)], ['NAXIS2', String(declaredRows)],
       ['PCOUNT', '0'], ['GCOUNT', '1'], ['TFIELDS', '1'],
       ['TTYPE1', "'VALUE   '"], ['TFORM1', "'D       '"],
     ]);
-    writeFileSync(filePath, Buffer.concat([primary, tableHeader]));
+    const rows = Buffer.alloc(rowLength * realRows);
+    for (let index = 0; index < realRows; index += 1) {
+      rows.writeDoubleBE(index * 1.5, index * rowLength);
+    }
+    writeFileSync(filePath, Buffer.concat([primary, tableHeader, padBlock(rows)]));
 
     const manifest = await parser.scanFitsManifest(filePath);
-    await assert.rejects(
-      () => parser.loadTablePreview(filePath, manifest.hdus[1]),
-      /too large for the built-in preview/
-    );
+    const table = await parser.loadTablePreview(filePath, manifest.hdus[1]);
+
+    assert.strictEqual(parser.isTableFullyLoaded(table), false, 'a huge table must not be held in memory');
+    assert.strictEqual(table.bytes, undefined);
+    assert.strictEqual(table.totalRows, declaredRows);
+
+    const page = await parser.readTableRowRange(table, 0, realRows);
+    assert.strictEqual(page.length, realRows, 'pages should come straight off disk');
+    assert.deepStrictEqual(page[0], ['0']);
+    assert.deepStrictEqual(page[3], ['4.5']);
+
+    const message = parser.describeTableTooLarge(table);
+    assert.match(message, /search or sort/);
+    assert.match(message, /page through it and export it/);
   });
+}
+
+// The same reader serves in-memory tables, so both paths return identical rows.
+async function testPagedReadMatchesInMemoryRead() {
+  const rowLength = 4;
+  const rowCount = 9;
+  const rows = Buffer.alloc(rowLength * rowCount);
+  for (let index = 0; index < rowCount; index += 1) {
+    rows.writeInt32BE(index * 11, index * rowLength);
+  }
+
+  await withBinTable(
+    {
+      rowLength,
+      rowCount,
+      fieldCount: 1,
+      columns: [['TTYPE1', "'N       '"], ['TFORM1', "'J       '"]],
+      rows,
+    },
+    async (filePath, manifest) => {
+      const table = await parser.loadTablePreview(filePath, manifest.hdus[1]);
+      assert.strictEqual(parser.isTableFullyLoaded(table), true);
+
+      const middle = await parser.readTableRowRange(table, 3, 4);
+      assert.deepStrictEqual(middle, [['33'], ['44'], ['55'], ['66']]);
+
+      // A range running past the end is clamped, not padded.
+      const tail = await parser.readTableRowRange(table, 7, 10);
+      assert.deepStrictEqual(tail, [['77'], ['88']]);
+      assert.deepStrictEqual(await parser.readTableRowRange(table, 20, 5), []);
+    }
+  );
+}
+
+// A frame past the pixel budget used to be refused outright. It is now sampled down to fit, so
+// even a multi-gigapixel mosaic can be looked at.
+async function testOversizedImageIsDecimatedRatherThanRefused() {
+  const width = 40;
+  const height = 30;
+  await withImage(
+    {
+      bitpix: -32,
+      dimensions: [width, height],
+      valueAt: ([x, y]) => y * 100 + x,
+    },
+    async (filePath, manifest) => {
+      const hdu = manifest.hdus[0];
+      // A budget of 100 pixels forces a stride of 4: ceil(40/4) x ceil(30/4) = 10 x 8 = 80.
+      const preview = await parser.loadImageSlicePreview(filePath, hdu, {}, { maxPreviewPixels: 100 });
+
+      assert.strictEqual(preview.downsample, 4);
+      assert.strictEqual(preview.width, 10);
+      assert.strictEqual(preview.height, 8);
+
+      // Output pixel (i, j) must be source pixel (4i, 4j), not an average or a neighbour.
+      for (const [i, j] of [[0, 0], [3, 2], [9, 7]]) {
+        assert.strictEqual(
+          preview.pixels[j * preview.width + i],
+          (j * 4) * 100 + (i * 4),
+          `decimated pixel (${i}, ${j}) should sample source (${i * 4}, ${j * 4})`
+        );
+      }
+
+      // The same frame within budget is untouched.
+      const full = await parser.loadImageSlicePreview(filePath, hdu, {});
+      assert.strictEqual(full.downsample, 1);
+      assert.strictEqual(full.width, width);
+      assert.strictEqual(full.height, height);
+      assert.strictEqual(full.pixels[5 * width + 7], 5 * 100 + 7);
+    }
+  );
+}
+
+function testDownsampleFactorAndWcsRescale() {
+  assert.strictEqual(parser.chooseDownsampleFactor(100, 100, 1000000), 1, 'within budget stays 1:1');
+  assert.strictEqual(parser.chooseDownsampleFactor(40, 30, 100), 4);
+  assert.strictEqual(parser.chooseDownsampleFactor(19372, 19372, 32000000), 4);
+  // The factor must actually satisfy the budget, not just approximately: ceil() on both axes can
+  // leave a naive sqrt estimate one short.
+  for (const [w, h, budget] of [[1000, 3, 100], [7, 999, 50], [12345, 6789, 1000], [65, 65, 100]]) {
+    const factor = parser.chooseDownsampleFactor(w, h, budget);
+    assert(
+      Math.ceil(w / factor) * Math.ceil(h / factor) <= budget,
+      `factor ${factor} for ${w}x${h} does not fit a budget of ${budget}`
+    );
+  }
+
+  // Output pixel i samples source (i-1)*N+1, so the reference pixel moves and the scale grows.
+  const wcs = {
+    frame: 'ICRS', unit: 'deg', projection: 'TAN',
+    crpix: [9, 5], crval: [150, 2], cd: [[-0.001, 0], [0, 0.001]],
+  };
+  assert.strictEqual(parser.scaleWcsForDownsample(wcs, 1), wcs, 'no rescale at 1:1');
+  const scaled = parser.scaleWcsForDownsample(wcs, 4);
+  assert.strictEqual(scaled.crpix[0], 3);
+  assert.strictEqual(scaled.crpix[1], 2);
+  assert.deepStrictEqual(scaled.cd, [[-0.004, 0], [0, 0.004]]);
+  assert.strictEqual(parser.scaleWcsForDownsample(null, 4), null);
 }
 
 /** Minimal RFC 4180 reader, used to confirm the export parses back to the original values. */

@@ -78,10 +78,15 @@
                 wcs: payload.wcs || null,
                 bunit: payload.bunit || '',
                 bayer: payload.bayer || null,
+                downsample: Math.max(1, payload.downsample || 1),
             };
 
             if (!preserveView) {
-                this.scaleMode = payload.defaultScaleMode || 'zscale';
+                // A demosaiced frame is a picture, not a measurement to stretch: zscale clips
+                // the highlights out of it, so colour frames start at Min/Max.
+                this.scaleMode = this.imageState.bayer
+                    ? 'minmax'
+                    : (payload.defaultScaleMode || 'zscale');
                 this.stretchMode = payload.defaultStretch || 'linear';
                 this.colorMap = payload.defaultColorMap || 'gray';
                 this.invertColorMap = false;
@@ -446,6 +451,8 @@
             const imageYFromTop = (offsetY - this.offsetY) / this.zoom;
             const { pixelX, pixelY, pixelYFromTop, xCoord, yCoord } =
                 toFitsCoordinates(imageX, imageYFromTop, this.imageState.height);
+            // The readout is in original-image pixels even when the view is decimated.
+            const sourceScale = this.imageState.downsample;
 
             if (
                 pixelX < 0 ||
@@ -464,10 +471,10 @@
 
             const pixelIndex = pixelY * this.imageState.width + pixelX;
             this.cursorSample = {
-                pixelX,
-                pixelY,
-                xCoord,
-                yCoord,
+                pixelX: pixelX * sourceScale,
+                pixelY: pixelY * sourceScale,
+                xCoord: (xCoord - 1) * sourceScale + 1,
+                yCoord: (yCoord - 1) * sourceScale + 1,
                 value: this.imageState.pixels[pixelIndex],
             };
             this.lastWorld = computeWorldCoordinates(this.imageState.wcs, xCoord, yCoord);
@@ -801,7 +808,12 @@
             }
 
             const zoomPercent = `${Math.round(this.zoom * 100)}%`;
-            this.primaryStatusEl.textContent = `Zoom ${zoomPercent}`;
+            // Say so when the frame was too large to show at full resolution, rather than
+            // letting the pixel readout quietly skip values.
+            const sampling = this.imageState.downsample > 1
+                ? ` · every ${ordinal(this.imageState.downsample)} pixel`
+                : '';
+            this.primaryStatusEl.textContent = `Zoom ${zoomPercent}${sampling}`;
 
             if (!this.cursorSample) {
                 this.secondaryStatusEl.textContent = '';
@@ -810,7 +822,7 @@
 
             const unitSuffix = this.imageState.bunit ? ` ${this.imageState.bunit}` : '';
             const primaryParts = [
-                `Zoom ${zoomPercent}`,
+                `Zoom ${zoomPercent}${sampling}`,
                 `x, y = ${formatCursorCoordinate(this.cursorSample.xCoord)}, ${formatCursorCoordinate(this.cursorSample.yCoord)}`,
                 `value ${formatSampleValue(this.cursorSample.value)}${unitSuffix}`,
             ];
@@ -959,6 +971,13 @@
         return Math.abs(value) >= 1000 || Math.abs(value) < 0.001
             ? value.toExponential(4)
             : value.toFixed(6).replace(/\.?0+$/, '');
+    }
+
+    function ordinal(value) {
+        if (value % 100 >= 11 && value % 100 <= 13) {
+            return `${value}th`;
+        }
+        return `${value}${['th', 'st', 'nd', 'rd'][value % 10] || 'th'}`;
     }
 
     function formatDegrees(value) {
