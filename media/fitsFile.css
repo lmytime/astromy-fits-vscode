@@ -234,6 +234,47 @@ footer a {
     z-index: 2;
 }
 
+.cube-spectrum-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 14px;
+}
+
+.cube-spectrum-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 12px;
+    border-radius: 4px;
+    background-color: var(--vscode-editorWidget-background);
+}
+
+.cube-spectrum-group .image-toolbar-label-text {
+    text-transform: none;
+    letter-spacing: 0;
+}
+
+.cube-axis-select {
+    max-width: 190px;
+}
+
+.cube-spectrum-readouts {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    min-height: 16px;
+    color: var(--vscode-descriptionForeground);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+
+.cube-spectrum-slice-position {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
 .cube-display-axis-controls,
 .cube-extra-axis-controls {
     display: inline-flex;
@@ -254,6 +295,59 @@ footer a {
 
 .placeholder-retry {
     align-self: flex-start;
+}
+
+/* Full-width child of the wrapping .data-meta row, so it sits on its own line beneath it. */
+.data-meta > .loading-bar {
+    flex: 0 0 100%;
+    margin-top: 2px;
+}
+
+/* Indeterminate progress bar shown while a preview is being read. */
+.loading-bar {
+    position: relative;
+    height: 3px;
+    flex: 0 0 auto;
+    overflow: hidden;
+    background-color: var(--vscode-progressBar-background, var(--vscode-editorWidget-border));
+    opacity: 0.25;
+}
+
+.loading-bar::before {
+    content: '';
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: 35%;
+    background-color: var(--vscode-progressBar-background, var(--vscode-focusBorder));
+    animation: loading-bar-sweep 1.1s ease-in-out infinite;
+}
+
+@keyframes loading-bar-sweep {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(385%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .loading-bar::before {
+        animation: none;
+        width: 100%;
+        opacity: 0.6;
+    }
+}
+
+.row-index-header,
+.row-index-cell {
+    width: 1%;
+    white-space: nowrap;
+    text-align: right;
+    padding-right: 10px;
+    color: var(--vscode-descriptionForeground);
+    font-variant-numeric: tabular-nums;
+    user-select: none;
+}
+
+.row-index-header {
+    text-align: right;
 }
 
 .table-notice {
@@ -297,10 +391,6 @@ footer a {
     padding: 16px;
     border-radius: 4px;
     background-color: var(--vscode-editorWidget-background);
-}
-
-.hidden {
-    display: none !important;
 }
 
 .right-container pre,
@@ -473,9 +563,9 @@ footer a {
 
 .cube-spectrum-toolbar {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
     padding: 6px 12px;
     border-bottom: 1px solid var(--vscode-editorWidget-border);
     background-color: var(--vscode-editor-background);
@@ -586,15 +676,25 @@ footer a {
     position: absolute;
     inset: 0;
     display: flex;
+    flex-direction: column;
+    gap: 12px;
     align-items: center;
     justify-content: center;
-    background: color-mix(in srgb, var(--vscode-editor-background) 88%, transparent);
+    /* Plain rgba rather than color-mix(), which the declared minimum VS Code version predates. */
+    background: var(--vscode-editor-background);
+    opacity: 0.92;
     color: var(--vscode-editor-foreground);
     font-weight: 600;
     z-index: 4;
     pointer-events: none;
     text-align: center;
     padding: 16px;
+}
+
+.image-loading .loading-bar {
+    width: min(240px, 60%);
+    opacity: 1;
+    border-radius: 2px;
 }
 
 .image-status {
@@ -749,4 +849,14 @@ mark {
     background-color: rgba(255, 215, 0, 0.4);
     color: inherit;
     padding: 0;
+}
+
+/*
+ * Kept last on purpose. Several toolbar rules below declare `display: ... !important` at the
+ * same specificity as this one, so source order decides: with .hidden earlier, those controls
+ * could never actually be hidden -- which is why the Bayer, colormap and Invert controls kept
+ * showing when they should not have.
+ */
+.hidden {
+    display: none !important;
 }

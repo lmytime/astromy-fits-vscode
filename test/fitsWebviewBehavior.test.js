@@ -29,6 +29,88 @@ async function run() {
   await testCubeExposesDisplayAxisSelection();
   await testTwoDimensionalImageHasNoAxisControls();
   await testSearchOnAPagedTableFallsBackInsteadOfBreaking();
+  await testTableHasAnIndexColumn();
+  await testMetaRowOmitsBitpix();
+  await testCubeToolbarIsGrouped();
+  await testLoadingBarAppearsWhileDataLoads();
+}
+
+// An Excel-style row number, taken from the file rather than the page, so it still identifies
+// the record once the view is sorted or filtered.
+async function testTableHasAnIndexColumn() {
+  const harness = createHarness();
+  await harness.init({ hdus: [tableHdu(0)] });
+
+  const headerCells = harness.nodes.tablePane.querySelectorAll('th');
+  assert.strictEqual(headerCells[0].textContent, '#', 'the first column should be the row number');
+  assert(headerCells[0].classList.contains('row-index-header'));
+
+  const indexCells = harness.nodes.tablePane.querySelectorAll('td')
+    .filter((cell) => cell.classList.contains('row-index-cell'));
+  // The harness serves file rows 4 and 2, so the column shows 5 and 3 -- not 1 and 2, which is
+  // what a page-position counter would give.
+  assert.deepStrictEqual(indexCells.map((cell) => cell.textContent), ['5', '3']);
+
+  // Every body row gains exactly one index cell, so the header and rows stay aligned.
+  const bodyRows = harness.nodes.tablePane.querySelectorAll('tr')
+    .filter((row) => row.querySelectorAll('td').length);
+  for (const row of bodyRows) {
+    assert.strictEqual(
+      row.querySelectorAll('td').length,
+      headerCells.length,
+      'each row must have a cell for every header, index column included'
+    );
+  }
+}
+
+async function testMetaRowOmitsBitpix() {
+  const harness = createHarness();
+  await harness.init({ hdus: [imageHdu(0, true)] });
+
+  const meta = collectText(harness.nodes.bottomMeta);
+  assert(!meta.includes('BITPIX'), `the info row should not carry BITPIX; got: ${meta}`);
+  assert(meta.includes('HDU 0'), 'but it should still identify the HDU');
+}
+
+// The cube controls are split into labelled groups over two rows rather than one long strip.
+async function testCubeToolbarIsGrouped() {
+  const harness = createHarness();
+  await harness.init({ hdus: [fourDCubeHdu(0)] });
+
+  const controls = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-controls');
+  const readouts = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-readouts');
+  assert.strictEqual(controls.length, 1, 'controls belong on their own row');
+  assert.strictEqual(readouts.length, 1, 'readouts belong on their own row');
+
+  const groups = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-group')
+    .filter((group) => !group.classList.contains('hidden'));
+  assert(groups.length >= 3, `expected the controls to be grouped, saw ${groups.length}`);
+
+  // The current slice reads from the stepper, between its arrows.
+  const position = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-slice-position')[0];
+  assert(position && /slice \d+ \/ \d+/.test(position.textContent), `unexpected: ${position?.textContent}`);
+}
+
+async function testLoadingBarAppearsWhileDataLoads() {
+  const harness = createHarness();
+  await harness.init({ hdus: [tableHdu(0)] });
+
+  const findBar = () => harness.nodes.bottomMeta.querySelectorAll('div')
+    .find((node) => node.classList.contains('loading-bar'));
+
+  // A completed load leaves the bar in place but hidden.
+  const bar = findBar();
+  assert(bar, 'a loading bar should be inserted into the info row');
+  assert(bar.classList.contains('hidden'), 'it must be hidden once loading finishes');
+
+  // While a read is in flight it is visible and announced.
+  harness.editor._setDataLoading(true, 'Loading table rows');
+  assert(!findBar().classList.contains('hidden'));
+  assert.strictEqual(findBar().attributes.role, 'progressbar');
+  assert.strictEqual(findBar().attributes['aria-label'], 'Loading table rows');
+
+  harness.editor._setDataLoading(false);
+  assert(findBar().classList.contains('hidden'));
 }
 
 // Very large tables are paged from disk and cannot be filtered or sorted. Attempting it must
@@ -450,8 +532,9 @@ async function testSpectrumClickRequestsSelectedSlice() {
   assert.strictEqual(latestImageRequest.args.slices['3'], 5);
   assert.strictEqual(latestImageRequest.args.collapse, null);
 
-  const sliceLabel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-collapse-label')[0];
-  assert.strictEqual(sliceLabel.textContent, 'slice ID 5');
+  // The current slice is shown between the stepper's arrows.
+  const slicePosition = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-slice-position')[0];
+  assert.strictEqual(slicePosition.textContent, 'slice 5 / 5');
 }
 
 async function testSpectrumSliceScrollButtonsStepSelectedSlice() {
@@ -476,15 +559,15 @@ async function testSpectrumSliceScrollButtonsStepSelectedSlice() {
   const imageRequests = harness.requests.filter((request) => request.method === 'getImagePreview');
   const previousImageRequest = imageRequests[imageRequests.length - 1];
   assert.strictEqual(previousImageRequest.args.slices['3'], 4);
-  let sliceLabel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-collapse-label')[0];
-  assert.strictEqual(sliceLabel.textContent, 'slice ID 4');
+  let slicePosition = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-slice-position')[0];
+  assert.strictEqual(slicePosition.textContent, 'slice 4 / 5');
 
   scrollButtons = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-slice-scroll-button');
   assert.strictEqual(scrollButtons.length, 2);
   scrollButtons[1].click();
   await new Promise((resolve) => setTimeout(resolve, 20));
-  sliceLabel = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-collapse-label')[0];
-  assert.strictEqual(sliceLabel.textContent, 'slice ID 5');
+  slicePosition = harness.nodes.imagePane.querySelectorAll('.cube-spectrum-slice-position')[0];
+  assert.strictEqual(slicePosition.textContent, 'slice 5 / 5');
 }
 
 async function testSpectrumHoverShowsAxisValue() {
@@ -621,6 +704,7 @@ function createHarness(options = {}) {
     // Direct access to the webview's RPC client, for timeout behaviour that has no UI trigger.
     rpcRequest: (method, args, requestOptions) =>
       context.window.__fitsRpc.request(method, args, requestOptions),
+    get editor() { return context.window.__fitsEditor; },
     init: async ({ hdus }) => {
       await dispatchWindowMessage(listeners, {
         data: {
@@ -663,10 +747,13 @@ function buildRpcResult(message) {
     case 'getTablePage':
       return {
         rows: [['2', '0.2'], ['1', '1.5']],
+        // Deliberately not 0 and 1: the index column must show the row's place in the file,
+        // not its position on the page.
+        rowIndices: [4, 2],
         page: message.args.page,
         pageSize: message.args.pageSize,
-        totalRows: 2,
-        totalMatchedRows: 2,
+        totalRows: 8,
+        totalMatchedRows: 8,
       };
     case 'getSpectrumPreview':
       return {

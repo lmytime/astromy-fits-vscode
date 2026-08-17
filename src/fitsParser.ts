@@ -64,6 +64,30 @@ export interface FitsManifest {
 	hdus: HduManifest[];
 }
 
+/**
+ * Whether the file actually begins with a FITS primary header.
+ *
+ * Several extensions this editor claims -- .cat above all, but also .img and .lc -- are usually
+ * plain text. Opening one in a binary previewer shows nothing useful and, worse, hides the
+ * content behind an editor that cannot display it.
+ */
+export async function isFitsFile(filePath: string): Promise<boolean> {
+	const fileHandle = await open(filePath, 'r');
+	try {
+		const buffer = Buffer.alloc(CARD_SIZE);
+		const { bytesRead } = await fileHandle.read(buffer, 0, CARD_SIZE, 0);
+		if (bytesRead < 30) {
+			return false;
+		}
+		// The standard requires the first card of a FITS file to be SIMPLE = T. A conforming
+		// extension-only file starts with XTENSION, which some tools also emit.
+		const card = buffer.toString('ascii', 0, bytesRead);
+		return /^SIMPLE\s*=\s*T/.test(card) || /^XTENSION\s*=\s*'/.test(card);
+	} finally {
+		await fileHandle.close();
+	}
+}
+
 export type BayerPattern = 'RGGB' | 'BGGR' | 'GRBG' | 'GBRG';
 
 /**

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { Disposable, disposeAll } from './dispose';
 import { getNonce } from './util';
-import { buildCsvHeader, buildCsvRow, buildTableCsv, describeTableTooLarge, isTableFullyLoaded, readTableRowRange, loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, readTableRow, readTableRowText, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
+import { isFitsFile, buildCsvHeader, buildCsvRow, buildTableCsv, describeTableTooLarge, isTableFullyLoaded, readTableRowRange, loadImagePreview, loadImageSlicePreview, loadSpectrumPreview, loadTablePreview, readTableRow, readTableRowText, sortTableRowIndices, type FitsManifest, type HduManifest, type ImagePreviewRequest, type SpectrumPreviewRequest, type TablePreviewData, type TableSortRequest, loadHeaderCards, scanFitsManifest } from './fitsParser';
 
 const DEFAULT_TABLE_PAGE_SIZE = 50;
 const TABLE_PAGE_SIZES = [50, 100, 200, 500];
@@ -55,8 +55,11 @@ class LruCache<K, V> {
 class FitsDocument extends Disposable implements vscode.CustomDocument {
 	public static async create(uri: vscode.Uri, backupId: string | undefined): Promise<FitsDocument> {
 		const dataFile = typeof backupId === 'string' ? vscode.Uri.parse(backupId) : uri;
+		if (!await isFitsFile(dataFile.fsPath)) {
+			return new FitsDocument(uri, emptyManifest(dataFile.fsPath), false);
+		}
 		const manifest = await scanFitsManifest(dataFile.fsPath);
-		return new FitsDocument(uri, manifest);
+		return new FitsDocument(uri, manifest, true);
 	}
 
 	private readonly headerCardsCache = new LruCache<number, string[]>(24);
@@ -67,13 +70,15 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 
 	private constructor(
 		private readonly _uri: vscode.Uri,
-		private readonly _documentData: FitsManifest
+		private readonly _documentData: FitsManifest,
+		private readonly _isFits: boolean
 	) {
 		super();
 	}
 
 	public get uri(): vscode.Uri { return this._uri; }
 	public get documentData(): FitsManifest { return this._documentData; }
+	public get isFits(): boolean { return this._isFits; }
 
 	private readonly _onDidDispose = this._register(new vscode.EventEmitter<void>());
 	public readonly onDidDispose = this._onDidDispose.event;
@@ -115,6 +120,8 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 
 	public async getTablePage(index: number, page: number, pageSize: number, searchTerm: string, sort: TableSortRequest | null): Promise<{
 		rows: string[][];
+		/** Row number of each returned row within the file, so the view can label them. */
+		rowIndices: number[];
 		page: number;
 		pageSize: number;
 		totalRows: number;
@@ -131,8 +138,10 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 			if (normalizedTerm || sort) {
 				throw new Error(describeTableTooLarge(table));
 			}
+			const rows = await readTableRowRange(table, start, pageSize);
 			return {
-				rows: await readTableRowRange(table, start, pageSize),
+				rows,
+				rowIndices: rows.map((_, offset) => start + offset),
 				page,
 				pageSize,
 				totalRows: table.totalRows,
@@ -147,8 +156,10 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 				Array.from({ length: table.totalRows }, (_, rowIndex) => rowIndex),
 				sort
 			);
+			const visible = rowIndices.slice(start, end);
 			return {
-				rows: rowIndices.slice(start, end).map(rowIndex => readTableRow(table, rowIndex)),
+				rows: visible.map(rowIndex => readTableRow(table, rowIndex)),
+				rowIndices: visible,
 				page,
 				pageSize,
 				totalRows: table.totalRows,
@@ -157,11 +168,13 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 		}
 
 		const matches = this.getMatchingTableRows(index, table, normalizedTerm);
-		const rowIndices = this.orderTableRows(table, matches, sort);
-		const rows = rowIndices.slice(start, end).map(rowIndex => readTableRow(table, rowIndex));
+		const ordered = this.orderTableRows(table, matches, sort);
+		const rowIndices = ordered.slice(start, end);
+		const rows = rowIndices.map(rowIndex => readTableRow(table, rowIndex));
 
 		return {
 			rows,
+			rowIndices,
 			page,
 			pageSize,
 			totalRows: table.totalRows,
@@ -303,6 +316,14 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 		webviewPanel: vscode.WebviewPanel,
 		_token: vscode.CancellationToken
 	): Promise<void> {
+		// Extensions such as .cat are claimed by this editor but are usually plain text. Hand
+		// those straight back to the normal text editor rather than showing an empty preview.
+		if (!document.isFits) {
+			webviewPanel.dispose();
+			await vscode.commands.executeCommand('vscode.openWith', document.uri, 'default');
+			return;
+		}
+
 		this.webviews.add(document.uri, webviewPanel);
 
 		webviewPanel.webview.options = {
@@ -713,6 +734,16 @@ function readTableSort(args: Record<string, any> | undefined): TableSortRequest 
 	return {
 		columnIndex: sort.columnIndex,
 		direction: sort.direction,
+	};
+}
+
+function emptyManifest(filePath: string): FitsManifest {
+	return {
+		filePath,
+		fileName: filePath.replace(/^.*[\\/]/, ''),
+		fileSize: 0,
+		hduCount: 0,
+		hdus: [],
 	};
 }
 

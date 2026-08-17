@@ -32,6 +32,7 @@ async function run() {
   await testScaleSampleCoversTheWholeFrame();
   await testOversizedImageIsDecimatedRatherThanRefused();
   testDownsampleFactorAndWcsRescale();
+  await testNonFitsFilesAreRecognised();
 }
 
 // The point of zscale is that it fits the sky and rejects the bright tail, so a frame that is
@@ -274,6 +275,44 @@ function testDownsampleFactorAndWcsRescale() {
   assert.strictEqual(scaled.crpix[1], 2);
   assert.deepStrictEqual(scaled.cd, [[-0.004, 0], [0, 0.004]]);
   assert.strictEqual(parser.scaleWcsForDownsample(null, 4), null);
+}
+
+// Extensions such as .cat are claimed by this editor but are usually plain text. The previewer
+// has to be able to tell, so it can hand those back to the normal text editor.
+async function testNonFitsFilesAreRecognised() {
+  await withWorkspace(async (workspace) => {
+    const write = (name, contents) => {
+      const filePath = path.join(workspace, name);
+      writeFileSync(filePath, contents);
+      return filePath;
+    };
+
+    const plainCatalogue = write('sources.cat', '# id ra dec mag\n1 150.1 2.2 21.3\n2 150.2 2.3 22.0\n');
+    assert.strictEqual(await parser.isFitsFile(plainCatalogue), false);
+
+    assert.strictEqual(await parser.isFitsFile(write('empty.cat', '')), false);
+    assert.strictEqual(await parser.isFitsFile(write('tiny.cat', 'x')), false, 'a short file is not FITS');
+    assert.strictEqual(
+      await parser.isFitsFile(write('almost.cat', 'SIMPLETON = something that is not a FITS card'.padEnd(90, ' '))),
+      false,
+      'the keyword has to be SIMPLE with a T value, not merely start with those letters'
+    );
+
+    // A real primary header, and an extension-first file, are both accepted.
+    const primary = write('real.cat', buildHeader([
+      ['SIMPLE', 'T'], ['BITPIX', '8'], ['NAXIS', '0'],
+    ]).toString('binary'));
+    assert.strictEqual(await parser.isFitsFile(primary), true);
+  });
+
+  // And the files that really are FITS still scan.
+  await withImage(
+    { bitpix: -32, dimensions: [2, 2], valueAt: () => 1 },
+    async (filePath, manifest) => {
+      assert.strictEqual(await parser.isFitsFile(filePath), true);
+      assert.strictEqual(manifest.hdus.length, 1);
+    }
+  );
 }
 
 /** Minimal RFC 4180 reader, used to confirm the export parses back to the original values. */

@@ -100,12 +100,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com).
   against values generated with astropy 6.0.1, plus the pixel-centre convention and sexagesimal
   formatting edge cases.
 
+### Changed
+- Group the cube spectrum toolbar into labelled sections over two rows -- axes, sampling, and
+  visible range on top, readouts underneath -- and show the current slice inside the stepper
+  rather than as a separate label. Axis selectors now show the `CTYPE` rather than the full
+  `NAXISn CTYPE [unit]` label, which was taking most of the row.
+- Add an Excel-style row number as the first table column. It is the row's number in the file,
+  so it still identifies the record once the view is sorted or filtered.
+- Drop `BITPIX` from the HDU info row.
+- Show a progress bar while an image or table page is being read.
+- Hand files that are not FITS back to the normal text editor. `.cat` in particular is claimed by
+  this editor but is usually plain text, and opening one showed an empty preview with no way out.
+
 ### Packaging
 - Rewrite `.vscodeignore` as an allowlist. The published `0.4.0` and `0.5.0` packages shipped
   `.npm-cache/` and `.history/` — 307 files and 37.7 MB uncompressed, of which roughly 1 MB was
   the extension. The package is now 11 files and 0.26 MB.
 - Give `.eslintrc.json` an `extends` block. Without one it applied six rules and reported almost
   nothing; `eslint:recommended` plus the TypeScript recommended set now run clean.
+
+### Fixed (UI)
+- Move the `.hidden` rule to the end of the stylesheet. It ties on specificity with the toolbar
+  rules that declare `display: ... !important`, so source order decided, and while it sat above
+  them adding the class did nothing -- which is why the Bayer, colormap and Invert controls kept
+  appearing when they should have been hidden.
+- Replace `color-mix()` in the loading overlay, which the declared minimum VS Code version
+  predates.
 
 ### Security
 - Drop `unsafe-eval`, `wasm-unsafe-eval`, and the `blob:`/`connect-src`/`worker-src`/`child-src`

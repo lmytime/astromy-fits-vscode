@@ -495,6 +495,7 @@
             this._renderMeta(hdu);
             this._hideAllDataPanes();
 
+            this._setDataLoading(true, 'Loading preview');
             try {
                 if (hdu.compressedImage && !hdu.compressedImage.supported) {
                     const shape = hdu.compressedImage.dimensions.length
@@ -523,6 +524,10 @@
                     error instanceof Error ? error.message : String(error),
                     () => { void this._renderData(index); }
                 );
+            } finally {
+                if (this.selectedIndex === expectedIndex) {
+                    this._setDataLoading(false);
+                }
             }
         }
 
@@ -531,14 +536,12 @@
             const dimensionsLabel = hdu.dimensions.length || hdu.compressedImage
                 ? formatHduDimensions(hdu)
                 : 'no data axes';
-            const bitpixLabel = typeof hdu.bitpix === 'number' ? `BITPIX ${hdu.bitpix}` : null;
             const sizeLabel = hdu.hasData ? humanFileSize(hdu.dataByteLength) : 'no payload';
             const items = [
                 `HDU ${hdu.index}`,
                 extensionLabel,
                 hdu.kind,
                 dimensionsLabel,
-                bitpixLabel,
                 sizeLabel,
             ].filter(Boolean);
             this.bottomMetaMain.textContent = items.join(' • ');
@@ -651,6 +654,17 @@
             const state = this._getOrCreateTableState(hdu.index);
             state.requestToken += 1;
             const requestToken = state.requestToken;
+            this._setDataLoading(true, 'Loading table rows');
+            try {
+                await this._renderTableInner(hdu, expectedIndex, state, requestToken);
+            } finally {
+                if (state.requestToken === requestToken) {
+                    this._setDataLoading(false);
+                }
+            }
+        }
+
+        async _renderTableInner(hdu, expectedIndex, state, requestToken) {
             const meta = await this._ensureTableMeta(hdu.index);
             if (this.selectedIndex !== expectedIndex || state.requestToken !== requestToken) {
                 return;
@@ -689,6 +703,7 @@
             state.rows = pageResult.rows;
             state.totalRows = pageResult.totalRows;
             state.totalMatchedRows = pageResult.totalMatchedRows;
+            state.rowIndices = pageResult.rowIndices || null;
 
             this._drawTable(hdu.index);
         }
@@ -824,6 +839,13 @@
 
             const thead = document.createElement('thead');
             const headRow = document.createElement('tr');
+
+            const indexHeader = document.createElement('th');
+            indexHeader.className = 'row-index-header';
+            indexHeader.textContent = '#';
+            indexHeader.title = 'Row number in the file';
+            headRow.appendChild(indexHeader);
+
             columns.forEach((column) => {
                 const th = document.createElement('th');
                 const label = document.createElement('button');
@@ -873,14 +895,24 @@
             if (!pageRows.length) {
                 const emptyRow = document.createElement('tr');
                 const td = document.createElement('td');
-                td.colSpan = columns.length;
+                td.colSpan = columns.length + 1;
                 td.className = 'no-results';
                 td.textContent = state.filterTerm ? 'No matching rows found.' : 'No rows available.';
                 emptyRow.appendChild(td);
                 tbody.appendChild(emptyRow);
             } else {
-                pageRows.forEach((row) => {
+                pageRows.forEach((row, offset) => {
                     const tr = document.createElement('tr');
+                    // Row number in the file, so it still identifies the record once the view is
+                    // sorted or filtered.
+                    const indexCell = document.createElement('td');
+                    indexCell.className = 'row-index-cell';
+                    const rowNumber = state.rowIndices && typeof state.rowIndices[offset] === 'number'
+                        ? state.rowIndices[offset] + 1
+                        : state.page * state.pageSize + offset + 1;
+                    indexCell.textContent = String(rowNumber);
+                    tr.appendChild(indexCell);
+
                     row.forEach((cell) => {
                         const td = document.createElement('td');
                         appendHighlightedLine(td, cell || '', state.filterTerm);
@@ -1131,9 +1163,7 @@
             const collapseLabel = document.createElement('span');
             collapseLabel.className = 'cube-spectrum-collapse-label';
             if (state.collapse?.axis === state.spectralAxis) {
-                collapseLabel.textContent = `${state.collapse.method} slice ID ${state.collapse.start}-${state.collapse.end}`;
-            } else if (typeof state.slices[state.spectralAxis] === 'number') {
-                collapseLabel.textContent = `slice ID ${state.slices[state.spectralAxis]}`;
+                collapseLabel.textContent = `${state.collapse.method} of slices ${state.collapse.start}-${state.collapse.end}`;
             }
 
             const hoverReadout = document.createElement('span');
@@ -1145,19 +1175,33 @@
             const extraAxisControls = this._createExtraAxisControls(hdu, state);
             const displayAxisControls = this._createDisplayAxisControls(hdu, state);
 
-            this.spectrumToolbar.append(
+            // Two rows rather than one long strip: what you can change on top, what the cube is
+            // currently telling you underneath. Everything on the top row is grouped by what it
+            // acts on -- the axes, the sample, the visible range -- with the groups separated.
+            const axisGroup = createToolbarGroup('cube-spectrum-group', [
                 axisLabel,
                 frameControls,
                 displayAxisControls,
-                createLabeledControl('Aperture Radius', radiusInput),
                 extraAxisControls,
-                axisRangeControls,
+            ]);
+            const sampleGroup = createToolbarGroup('cube-spectrum-group', [
+                createLabeledControl('Aperture Radius', radiusInput),
                 lockButton,
-                collapseLabel,
-                hoverReadout,
+            ]);
+            const rangeGroup = createToolbarGroup('cube-spectrum-group', [
                 sliceScrollControls,
-                readout,
-            );
+                axisRangeControls,
+            ]);
+
+            const controlRow = document.createElement('div');
+            controlRow.className = 'cube-spectrum-controls';
+            controlRow.append(axisGroup, sampleGroup, rangeGroup);
+
+            const readoutRow = document.createElement('div');
+            readoutRow.className = 'cube-spectrum-readouts';
+            readoutRow.append(hoverReadout, collapseLabel, readout);
+
+            this.spectrumToolbar.append(controlRow, readoutRow);
             this._drawSpectrum();
         }
 
@@ -1266,15 +1310,19 @@
                 this._setSpectrumSlice(hdu, state, current - 1);
             });
             previous.classList.add('cube-spectrum-slice-scroll-button');
-            previous.title = 'Previous slice ID';
+            previous.title = 'Previous slice';
             previous.disabled = current <= 0;
+
+            const position = document.createElement('span');
+            position.className = 'cube-spectrum-slice-position';
+            position.textContent = `slice ${current} / ${Math.max(0, size - 1)}`;
             const next = createActionButton('>', () => {
                 this._setSpectrumSlice(hdu, state, current + 1);
             });
             next.classList.add('cube-spectrum-slice-scroll-button');
-            next.title = 'Next slice ID';
+            next.title = 'Next slice';
             next.disabled = current >= size - 1;
-            controls.append(previous, next);
+            controls.append(previous, position, next);
             return controls;
         }
 
@@ -1675,6 +1723,23 @@
             this.tablePane.classList.add('hidden');
         }
 
+        /** Progress bar shown while a table page or an image is being read. */
+        _setDataLoading(active, message) {
+            if (!this.loadingBar) {
+                this.loadingBar = document.createElement('div');
+                this.loadingBar.className = 'loading-bar hidden';
+                // A child of the info row rather than a sibling: .data-meta wraps, and a
+                // full-width child drops onto its own line beneath it. Relying on parentNode
+                // would leave the bar unattached wherever the row has not been mounted yet.
+                this.bottomMeta.appendChild(this.loadingBar);
+            }
+            this.loadingBar.classList.toggle('hidden', !active);
+            if (active && message) {
+                this.loadingBar.setAttribute('aria-label', message);
+                this.loadingBar.setAttribute('role', 'progressbar');
+            }
+        }
+
         _showPlaceholder(text, retry) {
             this._hideAllDataPanes();
             // Setting textContent first clears any previous retry button.
@@ -1715,6 +1780,7 @@
                     tableNotice: '',
                     requestToken: 0,
                     rows: [],
+                    rowIndices: null,
                     totalRows: 0,
                     totalMatchedRows: 0,
                     meta: null,
@@ -1896,6 +1962,19 @@
         return select;
     }
 
+    function createToolbarGroup(className, children) {
+        const group = document.createElement('div');
+        group.className = className;
+        // Skip groups whose contents are all hidden, so an empty separator never appears.
+        const visible = children.filter((child) => child && !child.classList.contains('hidden'));
+        if (!visible.length) {
+            group.classList.add('hidden');
+            return group;
+        }
+        group.append(...visible);
+        return group;
+    }
+
     function createLabeledControl(labelText, control) {
         const label = document.createElement('label');
         label.className = 'image-toolbar-label cube-field';
@@ -1971,10 +2050,10 @@
     }
 
     function axisDisplayName(axis) {
-        if (axis.label) {
-            return `${axis.label} (${axis.size})`;
-        }
-        return `NAXIS${axis.fitsIndex || axis.index + 1} (${axis.size})`;
+        // Compact enough for a toolbar select: the CTYPE is what identifies the axis, and
+        // repeating "NAXIS3 FREQ [Hz]" in full crowds everything else off the row.
+        const name = (axis.ctype || '').trim() || `NAXIS${axis.fitsIndex || axis.index + 1}`;
+        return `${name} (${axis.size})`;
     }
 
     function spectrumAxisTitle(axis) {
@@ -2355,8 +2434,10 @@
     }
 
     const editor = new FitsEditor();
-    // Exposed for tests: the RPC timeout path has no UI trigger of its own.
+    // Exposed for tests: the RPC timeout and the loading indicator have no UI trigger of their
+    // own that a headless harness can drive.
     window.__fitsRpc = editor.rpc;
+    window.__fitsEditor = editor;
 
     window.addEventListener('message', async (event) => {
         const { type, body } = event.data || {};

@@ -30,7 +30,12 @@
         }
 
         setLoading(message) {
-            this.loadingOverlay.textContent = message;
+            this.loadingOverlay.textContent = '';
+            const label = document.createElement('div');
+            label.textContent = message;
+            const bar = document.createElement('div');
+            bar.className = 'loading-bar';
+            this.loadingOverlay.append(label, bar);
             this.loadingOverlay.classList.remove('hidden');
         }
 
