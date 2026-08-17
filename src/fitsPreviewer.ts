@@ -243,6 +243,12 @@ class FitsDocument extends Disposable implements vscode.CustomDocument {
 export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<FitsDocument> {
 	private static readonly viewType = 'astronomy.fits';
 	private readonly webviews = new WebviewCollection();
+	/**
+	 * Panels that have gone away. Requests are answered asynchronously, so a slow read can
+	 * finish after the user closed the tab; posting to a disposed webview rejects, and an
+	 * unhandled rejection in the extension host is user-visible noise.
+	 */
+	private readonly disposedPanels = new WeakSet<vscode.WebviewPanel>();
 
 	public static register(context: vscode.ExtensionContext): vscode.Disposable {
 		return vscode.window.registerCustomEditorProvider(
@@ -286,7 +292,10 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 		const messageSubscription = webviewPanel.webview.onDidReceiveMessage(async (message: unknown) => {
 			await this.onMessage(document, webviewPanel, message);
 		});
-		webviewPanel.onDidDispose(() => messageSubscription.dispose());
+		webviewPanel.onDidDispose(() => {
+			this.disposedPanels.add(webviewPanel);
+			messageSubscription.dispose();
+		});
 	}
 
 	private async onMessage(document: FitsDocument, panel: vscode.WebviewPanel, message: unknown): Promise<void> {
@@ -311,6 +320,9 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 
 	private async handleRequest(document: FitsDocument, panel: vscode.WebviewPanel, message: RequestMessage): Promise<void> {
 		const requestId = message.requestId;
+		if (this.disposedPanels.has(panel)) {
+			return;
+		}
 		try {
 			let result: unknown;
 			switch (message.method) {
@@ -501,7 +513,12 @@ export class FitsEditorProvider implements vscode.CustomReadonlyEditorProvider<F
 	}
 
 	private postMessage<T>(panel: vscode.WebviewPanel, type: string, body: T): void {
-		panel.webview.postMessage({ type, body });
+		if (this.disposedPanels.has(panel)) {
+			return;
+		}
+		// The panel can also be disposed between the check and the post, so swallow the
+		// resulting rejection rather than letting it surface as an extension-host error.
+		void Promise.resolve(panel.webview.postMessage({ type, body })).then(undefined, () => undefined);
 	}
 }
 

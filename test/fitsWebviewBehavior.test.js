@@ -21,6 +21,69 @@ async function run() {
   await testDecodableCompressedImageRendersAsAnImage();
   await testHeaderPanelOffersCopyAndMatchCount();
   await testFourDCubeExposesItsExtraAxis();
+  await testFailedPreviewOffersRetry();
+  await testStalledRequestEventuallyRejects();
+  await testTableOffersCsvExportOfTheCurrentView();
+}
+
+// A failed preview used to leave a bare error string with no way forward.
+async function testFailedPreviewOffersRetry() {
+  const harness = createHarness({ failMethods: ['getImagePreview'] });
+  await harness.init({ hdus: [imageHdu(0, true)] });
+
+  assert(
+    harness.nodes.dataPlaceholder.textContent.includes('getImagePreview failed'),
+    'the error should be shown'
+  );
+  const retry = harness.nodes.dataPlaceholder.querySelectorAll('button')
+    .find((button) => button.textContent === 'Retry');
+  assert(retry, 'a failed preview should offer a Retry button');
+
+  const before = harness.requests.filter((request) => request.method === 'getImagePreview').length;
+  retry.listeners.click({ currentTarget: retry });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  const after = harness.requests.filter((request) => request.method === 'getImagePreview').length;
+  assert(after > before, 'Retry should re-issue the request');
+}
+
+// A response that never arrives must not leave the pane spinning forever. getTablePage is
+// stalled rather than a method init depends on, so the editor still starts up normally.
+async function testStalledRequestEventuallyRejects() {
+  const harness = createHarness({ stallMethods: ['getTablePage'] });
+  await harness.init({ hdus: [imageHdu(0, true)] });
+
+  // A watchdog rather than assert.rejects: a promise that never settles would otherwise let the
+  // process exit cleanly with the assertion never running, so the test would pass vacuously.
+  const NEVER_SETTLED = Symbol('never settled');
+  const outcome = await Promise.race([
+    harness.rpcRequest('getTablePage', { hduIndex: 0, page: 0, pageSize: 50 }, { timeoutMs: 20 })
+      .then(() => 'resolved', (error) => error),
+    new Promise((resolve) => setTimeout(() => resolve(NEVER_SETTLED), 2000)),
+  ]);
+
+  assert.notStrictEqual(outcome, NEVER_SETTLED, 'an unanswered request must not hang forever');
+  // The webview runs in its own vm realm, so its Error is not this realm's Error.
+  assert(outcome && typeof outcome.message === 'string', `expected a rejection, got ${String(outcome)}`);
+  assert.match(outcome.message, /timed out/);
+}
+
+async function testTableOffersCsvExportOfTheCurrentView() {
+  const harness = createHarness();
+  await harness.init({ hdus: [tableHdu(0)] });
+
+  const exportButton = harness.nodes.tablePane.querySelectorAll('button')
+    .find((button) => button.textContent === 'Export CSV');
+  assert(exportButton, 'the table pane should offer a CSV export');
+
+  exportButton.listeners.click({ currentTarget: exportButton });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const exportRequest = harness.requests.find((request) => request.method === 'exportTableCsv');
+  assert(exportRequest, 'clicking export should ask the host to write the file');
+  assert.strictEqual(exportRequest.args.hduIndex, 0);
+  // The export must follow the view, so the active filter and sort travel with it.
+  assert.strictEqual(exportRequest.args.searchTerm, '');
+  assert.strictEqual(exportRequest.args.sort, null);
 }
 
 // Without a control for the 4th (usually Stokes) axis, planes 1..n of that axis are unreachable:
@@ -342,9 +405,12 @@ async function testSpectrumHoverShowsAxisValue() {
   assert(hoverReadout.textContent.includes('slice ID 2'), `Unexpected hover readout: ${hoverReadout.textContent}`);
 }
 
-function createHarness() {
+function createHarness(options = {}) {
   const listeners = new Map();
   const requests = [];
+  // Methods listed here answer with an error, or never answer at all.
+  const failMethods = new Set(options.failMethods || []);
+  const stallMethods = new Set(options.stallMethods || []);
   const nodes = {
     title: new TestElement('div', 'title'),
     leftContainer: new TestElement('div', 'left-container'),
@@ -404,7 +470,16 @@ function createHarness() {
         return;
       }
       requests.push(message);
+      if (stallMethods.has(message.method)) {
+        return;
+      }
       setTimeout(() => {
+        if (failMethods.has(message.method)) {
+          dispatchWindowMessage(listeners, {
+            data: { type: 'response', body: { requestId: message.requestId, error: `${message.method} failed` } },
+          });
+          return;
+        }
         const result = buildRpcResult(message);
         dispatchWindowMessage(listeners, {
           data: {
@@ -439,6 +514,9 @@ function createHarness() {
   return {
     nodes,
     requests,
+    // Direct access to the webview's RPC client, for timeout behaviour that has no UI trigger.
+    rpcRequest: (method, args, requestOptions) =>
+      context.window.__fitsRpc.request(method, args, requestOptions),
     init: async ({ hdus }) => {
       await dispatchWindowMessage(listeners, {
         data: {

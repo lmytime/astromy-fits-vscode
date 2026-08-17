@@ -3,6 +3,15 @@
     const vscode = acquireVsCodeApi();
     const SPEED_OF_LIGHT_M_PER_S = 299792458;
 
+    // Generous, because a first read of a multi-gigabyte file is legitimately slow. The point is
+    // that a request which never gets answered ends as an actionable error instead of a spinner
+    // that stays up forever.
+    const REQUEST_TIMEOUT_MS = 120000;
+
+    function formatDuration(milliseconds) {
+        return milliseconds >= 1000 ? `${Math.round(milliseconds / 1000)}s` : `${milliseconds}ms`;
+    }
+
     class RpcClient {
         constructor() {
             this.nextId = 1;
@@ -17,6 +26,7 @@
                     return;
                 }
                 this.pending.delete(body.requestId);
+                window.clearTimeout(pending.timeoutHandle);
                 if (body.error) {
                     pending.reject(new Error(body.error));
                     return;
@@ -25,10 +35,17 @@
             });
         }
 
-        request(method, args) {
+        request(method, args, options = {}) {
             const requestId = this.nextId++;
+            const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : REQUEST_TIMEOUT_MS;
             return new Promise((resolve, reject) => {
-                this.pending.set(requestId, { resolve, reject });
+                const timeoutHandle = timeoutMs > 0
+                    ? window.setTimeout(() => {
+                        this.pending.delete(requestId);
+                        reject(new Error(`The ${method} request timed out after ${formatDuration(timeoutMs)}.`));
+                    }, timeoutMs)
+                    : 0;
+                this.pending.set(requestId, { resolve, reject, timeoutHandle });
                 vscode.postMessage({
                     type: 'request',
                     requestId,
@@ -423,6 +440,7 @@
                 if (this.selectedIndex !== expectedIndex) {
                     return;
                 }
+                this.headerCardsPromises.delete(index);
                 this._setHeaderPlaceholder(error instanceof Error ? error.message : String(error));
             }
         }
@@ -457,7 +475,10 @@
                 if (this.selectedIndex !== expectedIndex) {
                     return;
                 }
-                this._showPlaceholder(error instanceof Error ? error.message : String(error));
+                this._showPlaceholder(
+                    error instanceof Error ? error.message : String(error),
+                    () => { void this._renderData(index); }
+                );
             }
         }
 
@@ -1016,7 +1037,10 @@
                 this.imagePane.classList.remove('hidden');
                 void this._renderImage(hdu, hdu.index, { preserveImage: true }).catch((error) => {
                     if (this.selectedIndex === hdu.index) {
-                        this._showPlaceholder(error instanceof Error ? error.message : String(error));
+                        this._showPlaceholder(
+                            error instanceof Error ? error.message : String(error),
+                            () => this._scheduleCubeImageRefresh(hdu, true)
+                        );
                     }
                 });
             };
@@ -1726,9 +1750,15 @@
             this.tablePane.classList.add('hidden');
         }
 
-        _showPlaceholder(text) {
+        _showPlaceholder(text, retry) {
             this._hideAllDataPanes();
+            // Setting textContent first clears any previous retry button.
             this.dataPlaceholder.textContent = text;
+            if (typeof retry === 'function') {
+                const retryButton = createActionButton('Retry', () => retry());
+                retryButton.classList.add('placeholder-retry');
+                this.dataPlaceholder.appendChild(retryButton);
+            }
             this.dataPlaceholder.classList.remove('hidden');
         }
 
@@ -2417,6 +2447,8 @@
     }
 
     const editor = new FitsEditor();
+    // Exposed for tests: the RPC timeout path has no UI trigger of its own.
+    window.__fitsRpc = editor.rpc;
 
     window.addEventListener('message', async (event) => {
         const { type, body } = event.data || {};
